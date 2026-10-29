@@ -38,6 +38,7 @@ def train_qat(
     val_loader=None,
     max_val_batches: int = None,
     log_fn=print,
+    epoch_callback=None,
 ) -> list:
     """递推模式下的 QAT 微调。
 
@@ -50,6 +51,8 @@ def train_qat(
         max_batches_per_epoch: 限制每个 epoch 的 batch 数（快速验证用）
         val_loader: 可选，每个 epoch 结束后评估
         log_fn: 日志函数
+        epoch_callback: 可选，每个 epoch 结束后调用 `(model, epoch, record)`，
+            用于按 epoch 保存 checkpoint（长任务崩溃时保留进度）
 
     Returns:
         history: 每个 epoch 的 dict 列表
@@ -130,5 +133,12 @@ def train_qat(
             f"loss {record['train_loss']:.4f} | acc {record['train_acc']:.2f}%"
             + (f" | val {record['val_acc']:.2f}%" if "val_acc" in record else "")
         )
+
+        if epoch_callback is not None:
+            epoch_callback(model, epoch, record)
+
+        # 长任务 + 小显存：每个 epoch 后回收缓存，降低碎片导致的 cuDNN 错误概率
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     return history

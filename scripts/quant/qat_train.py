@@ -88,6 +88,8 @@ def parse_args():
                         help="按类别分层抽样训练集的比例（如 0.05 / 0.1）；None 表示全量")
 
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-cudnn", action="store_true",
+                        help="禁用 cuDNN（规避 CUDNN_STATUS_MAPPING_ERROR；略慢但更稳定）")
 
     return parser.parse_args()
 
@@ -108,6 +110,11 @@ def main():
     tag = args.tag or qcfg.param_mode
     out_dir = args.out_dir or os.path.join(args.ckpt_dir, f"quant_qat_{tag}")
     os.makedirs(out_dir, exist_ok=True)
+
+    if args.no_cudnn:
+        # 4 GB 卡上长时递推 QAT 偶发 cuDNN mapping error；关掉 cudnn 更稳
+        torch.backends.cudnn.enabled = False
+        print("==> cuDNN disabled (--no-cudnn)")
 
     # ---- 实验配置与 FP 权重 ----
     train_cfg = load_experiment_config(args.ckpt_dir)
@@ -164,6 +171,21 @@ def main():
     print(f"\n[PTQ] acc={before['acc']:.2f}% | loss={before['loss']:.4f}")
 
     # ---- QAT ----
+    def save_epoch(model, epoch, record):
+        """每个 epoch 落一个 checkpoint，长任务崩溃时仍可评估已有进度。"""
+        path = os.path.join(out_dir, f"quant_epoch{epoch + 1}.pth")
+        save_quant_checkpoint(
+            model,
+            path,
+            meta={
+                "source_experiment": os.path.abspath(args.ckpt_dir),
+                "strategy": label,
+                "epoch": epoch + 1,
+                "val_acc": record.get("val_acc"),
+            },
+        )
+        print(f"[epoch {epoch + 1}] saved {path}")
+
     t0 = time.time()
     history = train_qat(
         model,
@@ -175,6 +197,7 @@ def main():
         max_batches_per_epoch=args.max_train_batches,
         val_loader=monitor_loader,
         max_val_batches=None,
+        epoch_callback=save_epoch,
     )
     elapsed = time.time() - t0
 
