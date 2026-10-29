@@ -45,7 +45,11 @@ from quant.data import (                                          # noqa: E402
 )
 from quant.evaluate import evaluate                               # noqa: E402
 from quant.memory import estimate_memory, format_memory           # noqa: E402
-from quant.model import build_quant_model, save_quant_checkpoint  # noqa: E402
+from quant.model import (                                           # noqa: E402
+    build_quant_model,
+    load_quant_checkpoint,
+    save_quant_checkpoint,
+)
 from quant.qat import train_qat                                   # noqa: E402
 
 
@@ -68,6 +72,8 @@ def parse_args():
 
     # 训练
     parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--init-quant", type=str, default=None,
+                        help="从已保存的量化 checkpoint 热启动（跳过 PTQ 构建/校准，用于中断后继续）")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1000.0)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -163,12 +169,19 @@ def main():
         train_loader = make_loader(shuffle=True, **train_loader_kwargs)
         subset_stats = {"fraction": 1.0, "total": None, "per_class": None}
 
-    # ---- 构建 + 校准（PTQ 起点）----
-    model = build_quant_model(fp_state_dict, qcfg=qcfg).to(device)
-    calibrate_model(model, calib_loader, device=device, max_batches=args.calib_batches)
+    # ---- 构建 + 校准（PTQ 起点），或从已有量化 checkpoint 热启动 ----
+    if args.init_quant:
+        model = load_quant_checkpoint(args.init_quant, map_location="cpu").to(device)
+        model.set_quantization(True)
+        model.set_observing(False)
+        before = {"acc": None, "loss": None}
+        print(f"\n[Warm start] {args.init_quant}")
+    else:
+        model = build_quant_model(fp_state_dict, qcfg=qcfg).to(device)
+        calibrate_model(model, calib_loader, device=device, max_batches=args.calib_batches)
 
-    before = evaluate(model, eval_loader, device=device)
-    print(f"\n[PTQ] acc={before['acc']:.2f}% | loss={before['loss']:.4f}")
+        before = evaluate(model, eval_loader, device=device)
+        print(f"\n[PTQ] acc={before['acc']:.2f}% | loss={before['loss']:.4f}")
 
     # ---- QAT ----
     def save_epoch(model, epoch, record):

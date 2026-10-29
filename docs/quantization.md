@@ -106,6 +106,15 @@ python scripts/quant/qat_train.py --ckpt-dir <exp> \
 最终指标仍在全量 test 集上计算。参考结果见
 [docs/qat_data_fraction.md](qat_data_fraction.md)。
 
+长任务中断后可从每 epoch 的 checkpoint 继续（优化器状态会重置）：
+
+```bash
+python scripts/quant/qat_train.py --ckpt-dir <exp> \
+    --init-quant <exp>/quant_qat_<tag>/quant_epoch1.pth \
+    --train-fraction 0.05 --epochs 2 --batch-size 8 --eval-batch-size 8 \
+    --num-workers 0 --max-eval-samples 0 --eval-every-epoch --tag warm2
+```
+
 ### 2.5 推理缓存（PTQ / eval 加速）
 
 静态校准之后，权重的伪量化结果 `Q(W)` 与输入无关。推理（`model.eval()` + `no_grad`）时
