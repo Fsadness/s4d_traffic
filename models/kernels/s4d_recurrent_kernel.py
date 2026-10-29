@@ -44,6 +44,11 @@ class S4DRecurrentKernel(S4DBaseKernel):
             dtype=torch.cfloat, device=device
         )
 
+    def select_active(self, keep):
+        """ragged batching：把 recurrent state 压缩到仍活跃的样本。"""
+        if self._state is not None:
+            self._state = self._state[keep]
+
     def forward_step(self, u_t):
         """
         Perform a single recurrent step of the S4D kernel.

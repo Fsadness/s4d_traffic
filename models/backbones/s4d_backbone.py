@@ -72,6 +72,12 @@ class S4DBackbone(nn.Module):
             if getattr(layer, "kernel_type", None) == "recurrent":
                 layer.reset_state(batch_size, device)
 
+    def select_active(self, keep):
+        """ragged batching：压缩每一层 recurrent state。"""
+        for layer in self.s4_layers:
+            if getattr(layer, "kernel_type", None) == "recurrent":
+                layer.kernel.select_active(keep)
+
     # ------------------------------------------------------------------
     # 整段前向
     # ------------------------------------------------------------------
