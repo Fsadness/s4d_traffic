@@ -358,6 +358,42 @@ logits, info = model.predict(x)
 - **延迟注意**：early exit 相对 recurrent 全段在 batch=1 约 1.1–2.0×，batch>1 可能更慢；
   相对 conv 全段通常没有收益。详见 [docs/early_exit.md](docs/early_exit.md)。
 
+### Batch=1 fast 模型（折叠 + CUDA Graph）
+
+`fast_exit/` 把 checkpoint（或已有 bundle）转成一个单文件 `fast.pth`：
+扁平参数、batch=1 专用、GPU 侧早退策略、可选 CUDA Graph。权重不变，early-exit 接口保留。
+
+```bash
+# 从 exp_dir 或 early_exit bundle 转换；bundle 会自动带上 exit_policy
+python scripts/fast_exit.py convert \
+    --source exports/ciciot_pixel_eps0.5 \
+    --out exports/fast/ciciot_pixel_e0.5.pth \
+    --backend cuda_graph --verify
+
+# 逐 step 等价性（默认 atol=2e-5；L≤320 可用 1e-5）
+python scripts/fast_exit.py parity \
+    --source exports/ciciot_pixel_eps0.5 \
+    --fast exports/fast/ciciot_pixel_e0.5.pth \
+    --split valid --max-samples 8 --device cuda
+
+# batch=1 延迟：conv 全段 / eager recurrent / fast
+python scripts/fast_exit.py bench \
+    --source exports/ciciot_pixel_eps0.5 \
+    --fast exports/fast/ciciot_pixel_e0.5.pth \
+    --max-samples 8 --device cuda
+```
+
+RTX 3080 实测（ε=0.5，batch=1）：
+
+| 结构 | conv 全段 | eager recurrent | fast（CUDA Graph） | fast vs eager | fast vs conv |
+|---|---:|---:|---:|---:|---:|
+| CICIoT pixel | 3.25 ms | 1254 ms | 132 ms | **9.47×** | 0.025×（慢 40×） |
+| CICIoT packet | 3.37 ms | 164 ms | 17.6 ms | **9.29×** | 0.191×（慢 5.2×） |
+
+- fast 主要省掉 launch/同步开销；每步仍约 0.14 ms，`break_even_steps` 只有 3.5–3.9 步，
+  所以 pixel 仍追不上 conv；packet 已接近，但还差约 5×。
+- 详细格式、GPU 侧策略、parity 容差与限制见 [docs/fast_exit.md](docs/fast_exit.md)。
+
 ---
 
 ## 量化（可选）
@@ -419,13 +455,21 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 │   ├── calibrate.py         # 编排：trace -> search -> bundle
 │   ├── bundle.py            # 保存/加载/校验/单文件导出
 │   ├── runtime.py           # ExitModel + load_exit_model + evaluate
-│   └── cli.py               # calibrate / show / evaluate / infer / export
+│   ├── cli.py               # calibrate / show / evaluate / infer / export
+├── fast_exit/               # batch=1 折叠模型 + CUDA Graph
+│   ├── model.py             # FastS4DExitModel + load_fast_exit_model
+│   ├── policy.py            # GPU 侧阈值/停止条件
+│   ├── convert.py           # checkpoint/bundle -> 单文件 fast.pth
+│   ├── parity.py            # 逐 step 等价性
+│   └── bench.py             # conv vs eager vs fast
 ├── quant/                   # 量化库（伪量化 / 量化核 / 校准 / QAT / 显存估算）
 ├── scripts/quant/           # 量化入口：ptq_eval / qat_train / diag_components
 ├── scripts/early_exit.py    # 早退标定/打包/评估/推理 CLI
+├── scripts/fast_exit.py  # batch=1 fast 转换/等价性/延迟 CLI
 ├── configs/quant/           # 量化策略文件（含按序列位置分段）
 ├── docs/quantization.md     # 量化实验说明
 ├── docs/early_exit.md       # 早退工程化说明
+├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph 说明
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序

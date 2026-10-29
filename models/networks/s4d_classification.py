@@ -291,6 +291,21 @@ class Model(nn.Module):
         else:
             return self._final_logits, None
 
+    def export_folded(self):
+        """导出 batch=1 fast 模型所需的折叠常量。
+
+        只读；要求 `eval()` / `prepare_for_inference()` 已经执行。
+        """
+        bb = self.backbone.export_folded()
+        return {
+            "backbone": bb,
+            "decoder_w": self.decoder.weight.detach().clone(),
+            "decoder_b": self.decoder.bias.detach().clone(),
+            "d_model": int(self.d_model),
+            "d_output": int(self.d_output),
+            "n_layers": len(self.backbone.s4_layers),
+        }
+
     def get_statistics(self):
         if self._stop_step is None:
             return {}

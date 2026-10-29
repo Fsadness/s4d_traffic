@@ -49,6 +49,16 @@ class S4DRecurrentKernel(S4DBaseKernel):
         if self._state is not None:
             self._state = self._state[keep]
 
+    def export_folded(self):
+        """导出 batch=1 推理所需的常量（需先 prepare_for_inference）。"""
+        if self.cached_A_bar is None or self.cached_B_bar is None or self.cached_C is None:
+            raise RuntimeError("prepare_for_inference() must be called before export_folded()")
+        return {
+            "A_bar": self.cached_A_bar.detach().clone(),
+            "B_bar": self.cached_B_bar.detach().clone(),
+            "C": self.cached_C.detach().clone(),
+        }
+
     def forward_step(self, u_t):
         """
         Perform a single recurrent step of the S4D kernel.

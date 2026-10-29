@@ -78,6 +78,21 @@ class S4DBackbone(nn.Module):
             if getattr(layer, "kernel_type", None) == "recurrent":
                 layer.kernel.select_active(keep)
 
+    def export_folded(self):
+        """导出 batch=1 推理所需的全部折叠常量（需先 prepare_for_inference）。"""
+        layers = []
+        for layer, norm in zip(self.s4_layers, self.norms):
+            d = layer.export_folded()
+            d["ln_w"] = norm.weight.detach().clone()
+            d["ln_b"] = norm.bias.detach().clone()
+            layers.append(d)
+        return {
+            "encoder_w": self.encoder.weight.detach().clone(),
+            "encoder_b": self.encoder.bias.detach().clone(),
+            "layers": layers,
+            "prenorm": bool(self.prenorm),
+        }
+
     # ------------------------------------------------------------------
     # 整段前向
     # ------------------------------------------------------------------
