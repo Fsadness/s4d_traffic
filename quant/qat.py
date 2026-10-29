@@ -61,8 +61,6 @@ def train_qat(
     model.set_quantization(True)     # 训练时也必须伪量化，否则不是 QAT
     model.set_observing(False)       # 静态校准已固定，不再更新范围
 
-    use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
-
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.Adam(params, lr=lr, weight_decay=0.0)
 
@@ -111,10 +109,6 @@ def train_qat(
                     loss=f"{loss_sum / total:.4f}",
                     acc=f"{100.0 * correct / total:.2f}%",
                 )
-
-            # 长时递推训练容易积累显存碎片；定期回收可避免 batch 时间劣化
-            if use_cuda and n_batches % 25 == 0:
-                torch.cuda.empty_cache()
 
             if max_batches_per_epoch is not None and n_batches >= max_batches_per_epoch:
                 break
