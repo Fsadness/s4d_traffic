@@ -15,6 +15,7 @@
 - [Tokenizer](#tokenizer)
 - [训练机制与产物](#训练机制与产物)
 - [评估](#评估)
+- [早退（Early Exit）](#早退early-exit)
 - [代码结构](#代码结构)
 - [已知限制](#已知限制)
 - [上游代码与引用](#上游代码与引用)
@@ -130,12 +131,23 @@ python test.py <save_dir>/<model>/<timestamp> --kernel recurrent
 python test.py <save_dir>/<model>/<timestamp> --mode stream
 ```
 
-`--mode stream` 使用分类网络的流式分支（`streaming=True` + 循环核）逐时间步推理，可接入早退策略
-（当前 `policies.ExitPolicy` 是占位实现：**永不早退**，因此结果与完整递推一致）。
+`--mode stream` 使用分类网络的流式分支（`streaming=True` + 循环核）逐时间步推理，可接入
+参数化早退策略（`conf-static` / `margin-static` / `combo-static` / `conf-annealed` /
+`conf-3stage`）。完整标定、打包、加载见 [docs/early_exit.md](docs/early_exit.md)。
 除常规指标外，`metrics.json` 会多一个 `streaming` 段：
 
 ```json
-"streaming": {"policy": "none", "total_steps": 1600, "avg_steps": 1600.0, "early_exit_ratio": 0.0}
+"streaming": {"policy": "conf-static(tau=0.999, n=1, rho=[0.6,1.0])",
+              "total_steps": 1600, "avg_steps": 1024.8,
+              "p95_steps": 1600.0, "work_pct": 64.05,
+              "early_exit_ratio": 0.82, "exit_accuracy": 98.22}
+```
+
+也可以直接用 `test.py` 指定策略：
+
+```bash
+python test.py <exp_dir> --mode stream --split valid \
+    --exit-policy conf-static --tau 0.999 --patience 1 --rho-min 0.6
 ```
 
 注意流式推理是 Python 逐时间步循环，延迟远高于整段 FFT 卷积，CPU 上尤其明显。
@@ -310,6 +322,44 @@ python test.py <exp_dir> [--batch_size N] [--num_workers N] [--device cuda|cpu] 
 
 ---
 
+## 早退（Early Exit）
+
+给定一个训练好的 `exp_dir`、精度损失预算 `ε`（百分点）和 early-exit 方案，
+`early_exit/` 会自动在 valid 上抽取逐样本轨迹、搜索参数、打包成可部署的 bundle：
+
+```bash
+# 标定 + 打包（--family auto 搜索全部 5 族；也可显式指定）
+python scripts/early_exit.py calibrate \
+    --exp-dir experiments/new/s4d_classification/20261029_034347 \
+    --epsilon 0.5 --family auto --out exports/ciciot_pixel_eps0.5
+
+# 查看 / test 单次评估 / 推理
+python scripts/early_exit.py show --bundle exports/ciciot_pixel_eps0.5
+python scripts/early_exit.py evaluate --bundle exports/ciciot_pixel_eps0.5 --split test
+python scripts/early_exit.py infer --bundle exports/ciciot_pixel_eps0.5 \
+    --input sample.npy --out preds.npz
+```
+
+Python API：
+
+```python
+from early_exit import ExitSpec, calibrate, load_exit_model
+
+res = calibrate("experiments/.../20261029_034347",
+                ExitSpec(epsilon=0.5, family="auto"),
+                "exports/ciciot_pixel_eps0.5")
+model = load_exit_model(res.bundle_path)
+logits, info = model.predict(x)
+```
+
+- bundle = `best.pth + config.yaml + exit_policy.json + calibration.csv + manifest.json`；
+- `load_exit_model()` 默认校验文件 SHA256；
+- 也支持单文件导出：`python scripts/early_exit.py export --bundle ... --out exit_model.pth`；
+- **延迟注意**：early exit 相对 recurrent 全段在 batch=1 约 1.1–2.0×，batch>1 可能更慢；
+  相对 conv 全段通常没有收益。详见 [docs/early_exit.md](docs/early_exit.md)。
+
+---
+
 ## 量化（可选）
 
 量化代码（论文 *Quantizing Small-Scale State-Space Models for Edge AI*）已合并进本仓库，
@@ -360,17 +410,28 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 │   └── networks/            # 分类（含流式）、重建两个 Model（+ recurrent 别名）
 ├── optim/optimizer.py       # AdamW + SSM 参数分组 + CosineAnnealing
 ├── policies/
-│   └── base.py              # ExitPolicy（当前为"永不早退"的占位实现）
+│   ├── base.py              # 策略注册表 + 默认不早退
+│   └── conf_step_exit.py    # 固定 conf / margin / combo / 动态 / 三段阈值
+├── early_exit/              # 自动标定 + bundle + 运行时 API
+│   ├── config.py            # ExitSpec + policy_from_params
+│   ├── traces.py            # 逐样本轨迹 + 内容指纹缓存
+│   ├── search.py            # 网格 / 回放 / 受约束选择
+│   ├── calibrate.py         # 编排：trace -> search -> bundle
+│   ├── bundle.py            # 保存/加载/校验/单文件导出
+│   ├── runtime.py           # ExitModel + load_exit_model + evaluate
+│   └── cli.py               # calibrate / show / evaluate / infer / export
 ├── quant/                   # 量化库（伪量化 / 量化核 / 校准 / QAT / 显存估算）
 ├── scripts/quant/           # 量化入口：ptq_eval / qat_train / diag_components
+├── scripts/early_exit.py    # 早退标定/打包/评估/推理 CLI
 ├── configs/quant/           # 量化策略文件（含按序列位置分段）
 ├── docs/quantization.md     # 量化实验说明
+├── docs/early_exit.md       # 早退工程化说明
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
 │   ├── logging.py           # train.log + meta.json
 │   └── metrics.py           # 指标、分类报告、混淆矩阵（评估入口共用）
-├── tests/                   # 护栏测试（kernel parity / checkpoint 兼容）
+├── tests/                   # 护栏测试（kernel parity / checkpoint 兼容 / early-exit API）
 ├── src/                     # 上游 state-spaces/s4 代码快照（运行时只用 src.models.nn）
 ├── extensions/kernels/      # 上游可选 CUDA 扩展（当前 S4D 路径不需要）
 ├── archive/                 # 已归档的上游 demo / train_full / 旧 README
@@ -378,7 +439,8 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 └── experiments/             # 训练产物（未纳入版本控制）
 ```
 
-> `.cache/manifests/` 存放数据集样本校验缓存（已被 `.gitignore` 忽略）：数据没变时直接复用，删除或修改文件会自动失效。
+> `.cache/manifests/` 存放数据集样本校验缓存，`.cache/exit_traces/` 存放 early-exit 逐样本轨迹
+> （均已被 `.gitignore` 忽略）：缓存键包含权重/配置哈希，换权重或改配置会自动失效。
 
 ---
 
@@ -390,8 +452,11 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 - **预训练数据缺位**：`pretrain.yaml` 指向 `pretrain_dataset`，需自行准备 `<data_dir>/pretrain_dataset/train/<class>/*.png`。
 - **循环核推理开销**：长序列（如 L=1600）逐步推理明显慢于 FFT 卷积核，仅适合流式/早退场景。
 - **流式模式要求循环核**：`streaming=True` 只接受 `kernel_type='recurrent'`；conv 训练的权重可以直接加载（键名一致），但流式前向会走递推实现。
-- **早退策略仍是占位**：`policies.ExitPolicy` 恒定返回"不停止"，`--mode stream` 目前等同于完整递推；
-  阈值 / margin / patience 等参数化策略尚未实现（接口与评估链路已就绪）。
+- **早退的延迟收益有限**：相对 recurrent 全段，batch=1 约 1.1–2.0×；batch>1 由于 ragged
+  batch 缩小、GPU 利用率下降，可能只有 0.64–1.17×；相对 conv 全段通常为负（每步 Python
+  开销约 0.9 ms，盈亏平衡点仅 4–5 步）。详见 [docs/early_exit.md](docs/early_exit.md)。
+- **早退参数必须按结构标定**：warm-up 不能全局用 10%（CICIoT pixel 需要 0.6）；阈值与
+  `n` 也随 dataset/tokenizer 变化。`early_exit/` 会用 valid 自动标定，但 test 只应评一次。
 - **量化只覆盖递推模式**：`quant/` 的伪量化作用在循环核上，FFT 卷积路径未量化；
   按序列位置的分段位宽只影响运行时量（状态与激活），权重仍按参数分组设位宽。
 - **`SafeImageFolder` 启动校验**：首次会做一次 `PIL.Image.verify()`，之后走 `.cache/manifests/` 缓存；数据变动会自动失效。

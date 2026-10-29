@@ -11,8 +11,11 @@ checkpoint/
 experiments/
 logs/
 
-# Local caches (e.g. dataset manifests)
+# Local caches (e.g. dataset manifests, early-exit traces)
 .cache/
+
+# Early-exit bundles / single-file exports
+exports/
 
 # Virtual environments
 .venv
