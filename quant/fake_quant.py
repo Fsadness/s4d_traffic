@@ -319,3 +319,17 @@ def make_quantizer(bits: int, cfg, per_head: bool = True, axis: int = 0, name: s
         dynamic=(cfg.calibration == "dynamic"),
         name=name,
     )
+
+
+def can_cache_weight(quantizer: UniformQuantizer) -> bool:
+    """判断"权重伪量化结果"能否缓存。
+
+    条件：推理态（无梯度）、量化已开启、已完成校准、且不在观察阶段。
+    QAT 训练时权重每步更新，不能缓存。
+    """
+    return (
+        not torch.is_grad_enabled()
+        and quantizer.enabled
+        and quantizer.calibrated
+        and not quantizer.observing
+    )

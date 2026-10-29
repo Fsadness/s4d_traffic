@@ -35,6 +35,7 @@ from .modules import (
     QuantConv1d,
     QuantLayerNorm,
     QuantLinear,
+    invalidate_weight_cache,
     set_observing,
     set_quant_enabled,
 )
@@ -250,6 +251,7 @@ class QuantS4DClassification(nn.Module):
         for norm in self.backbone.norms:
             norm.calibrate()
         self.decoder.calibrate()
+        invalidate_weight_cache(self)
 
     def quantizers(self):
         """遍历所有量化器（便于统计/调试）。"""
@@ -261,6 +263,7 @@ class QuantS4DClassification(nn.Module):
         """从 checkpoint 恢复后，把所有量化器标记为“已校准”。"""
         for q in self.quantizers():
             q.calibrated = True
+        invalidate_weight_cache(self)
 
     def set_quantization(self, enabled: bool):
         """推理/训练时开量化；校准阶段关闭。"""
@@ -269,6 +272,21 @@ class QuantS4DClassification(nn.Module):
     def set_observing(self, observing: bool):
         """校准阶段只让未校准的量化器收集统计量。"""
         set_observing(self, observing)
+
+    #########################
+    # 权重缓存失效
+    #########################
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if mode:
+            # 训练时权重会更新，必须丢弃 Q(W) 缓存
+            invalidate_weight_cache(self)
+        return self
+
+    def load_state_dict(self, *args, **kwargs):
+        result = super().load_state_dict(*args, **kwargs)
+        invalidate_weight_cache(self)
+        return result
 
 
 #############################

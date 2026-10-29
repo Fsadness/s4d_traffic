@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import repeat
 
-from .fake_quant import clip_state, make_quantizer
+from .fake_quant import can_cache_weight, clip_state, make_quantizer
 
 
 #############################
@@ -87,6 +87,10 @@ class QuantS4DRecurrentKernel(nn.Module):
         # ---- 按序列位置分段的额外量化器 ----
         # 未配置 segment_bits 时不创建任何模块，state_dict 键名与旧版完全一致。
         self._init_segment_quantizers()
+
+        # ---- 推理缓存：Q(Ā/B̄/C/D) 只与权重和量化参数有关 ----
+        for name in ("_cached_A_bar", "_cached_B_bar", "_cached_C", "_cached_D"):
+            self.register_buffer(name, None, persistent=False)
 
     def _init_segment_quantizers(self):
         """为分段位宽创建额外的量化器（按位宽去重）。
@@ -237,6 +241,9 @@ class QuantS4DRecurrentKernel(nn.Module):
         else:
             self.param_mode = "discrete"
 
+        # 参数已更换，清空推理缓存
+        self._cached_A_bar = self._cached_B_bar = self._cached_C = self._cached_D = None
+
     #########################
     # 离散化
     #########################
@@ -260,13 +267,37 @@ class QuantS4DRecurrentKernel(nn.Module):
         return A_bar, B_bar, C
 
     def quantized_params(self):
-        """返回量化后的 (Ā, B̄, C)——论文：Q(·) 总是作用在 Disc(·) 之后。"""
+        """返回量化后的 (Ā, B̄, C)——论文：Q(·) 总是作用在 Disc(·) 之后。
+
+        推理（PTQ/eval）时缓存结果：静态校准下它与输入无关，只需算一次。
+        """
+        if self._cached_A_bar is not None:
+            return self._cached_A_bar, self._cached_B_bar, self._cached_C
+
         A_bar, B_bar, C = self._discrete_params()
-        return (
-            self.q_a.forward_complex(A_bar),
-            self.q_b.forward_complex(B_bar),
-            self.q_c.forward_complex(C),
-        )
+        A_q = self.q_a.forward_complex(A_bar)
+        B_q = self.q_b.forward_complex(B_bar)
+        C_q = self.q_c.forward_complex(C)
+
+        if (
+            can_cache_weight(self.q_a)
+            and can_cache_weight(self.q_b)
+            and can_cache_weight(self.q_c)
+        ):
+            self._cached_A_bar = A_q.detach()
+            self._cached_B_bar = B_q.detach()
+            self._cached_C = C_q.detach()
+
+        return A_q, B_q, C_q
+
+    def quantized_D(self, D):
+        """量化直通项 D（推理时缓存）。"""
+        if self._cached_D is not None:
+            return self._cached_D
+        D_q = self.q_d(D)
+        if can_cache_weight(self.q_d):
+            self._cached_D = D_q.detach()
+        return D_q
 
     #########################
     # 前向
@@ -289,7 +320,7 @@ class QuantS4DRecurrentKernel(nn.Module):
 
         # ---- 1) 参数：离散化 + 伪量化 ----
         A_bar, B_bar, C = self.quantized_params()
-        D_q = self.q_d(D)
+        D_q = self.quantized_D(D)
 
         # ---- 2) 递推 ----
         x = torch.zeros(
@@ -345,9 +376,12 @@ class QuantS4DRecurrentKernel(nn.Module):
     def _quantized_output_linear(self, y: torch.Tensor, output_linear: nn.Module):
         """Conv1d(1x1) 权重量化 + 输出激活量化 + GLU。"""
         conv = output_linear[0]
-        w = conv.weight
-        if hasattr(conv, "weight_quantizer"):
-            w = conv.weight_quantizer(w)
+        if hasattr(conv, "quantized_weight"):
+            w = conv.quantized_weight()   # 复用 QuantConv1d 的推理缓存
+        else:
+            w = conv.weight
+            if hasattr(conv, "weight_quantizer"):
+                w = conv.weight_quantizer(w)
         y = F.conv1d(y, w, conv.bias)
 
         y = self._quantize_activations(y, "conv")
@@ -378,6 +412,7 @@ class QuantS4DRecurrentKernel(nn.Module):
             self.q_a.calibrate_complex(A_bar)
             self.q_b.calibrate_complex(B_bar)
             self.q_c.calibrate_complex(C)
+        self._cached_A_bar = self._cached_B_bar = self._cached_C = self._cached_D = None
 
     def extra_repr(self) -> str:
         return f"H={self.H}, N={self.N}, mode={self.param_mode}"

@@ -106,6 +106,35 @@ python scripts/quant/qat_train.py --ckpt-dir <exp> \
 最终指标仍在全量 test 集上计算。参考结果见
 [docs/qat_data_fraction.md](qat_data_fraction.md)。
 
+### 2.5 推理缓存（PTQ / eval 加速）
+
+静态校准之后，权重的伪量化结果 `Q(W)` 与输入无关。推理（`model.eval()` + `no_grad`）时
+实现会自动缓存：
+
+- `QuantLinear` / `QuantConv1d` / `QuantLayerNorm` 的 `Q(weight)`；
+- 递推核的 `Q(Ā) / Q(B̄) / Q(C) / Q(D)`（`continuous` 模式下还省掉每批的 `exp/log` 离散化）。
+
+缓存会在以下时机自动失效：
+
+| 触发 | 原因 |
+| --- | --- |
+| `model.train()` | QAT 时权重每步更新 |
+| `model.set_quantization(...)` / `set_observing(...)` | 量化开关/校准状态变化 |
+| `calibrate_params()` / `calibrate_weights()` | 量化范围更新 |
+| `model.load_state_dict(...)` | 权重被替换 |
+| `torch.is_grad_enabled() == True` | 有梯度需求时不缓存 |
+
+注意：**每步的状态 `x` 伪量化仍然无法缓存**（它随 token 变化），因此对 L=1600 的
+递推路径，缓存只省掉"每批一次"的参数伪量化，占比很小；对 L=100/146 的短序列、
+以及重复评估（PTQ 扫描、逐 epoch 评估）收益更明显。
+
+手工清理缓存（一般不需要）：
+
+```python
+from quant.modules import invalidate_weight_cache
+invalidate_weight_cache(model)
+```
+
 ### 2.4 组件消融
 
 ```bash

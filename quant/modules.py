@@ -19,7 +19,22 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .fake_quant import UniformQuantizer, make_quantizer
+from .fake_quant import UniformQuantizer, can_cache_weight, make_quantizer
+
+
+# 权重缓存字段（推理/PTQ 时把 Q(W) 存下来，避免每次 forward 重算）
+_CACHE_ATTRS = ("_cached_weight", "_cached_A_bar", "_cached_B_bar", "_cached_C", "_cached_D")
+
+
+def invalidate_weight_cache(module: nn.Module):
+    """清空整棵模型上的权重缓存。
+
+    在以下时机必须调用：切回训练模式、修改量化开关、重新校准、加载新权重。
+    """
+    for m in module.modules():
+        for name in _CACHE_ATTRS:
+            if getattr(m, name, None) is not None:
+                setattr(m, name, None)
 
 
 #############################
@@ -76,15 +91,24 @@ class QuantLinear(nn.Module):
         )
         # 输入激活量化器（由模型构建时注入，可为 None）
         self.act_quantizer = act_quantizer
+        # 推理态缓存：Q(weight) 只与权重和量化参数有关
+        self.register_buffer("_cached_weight", None, persistent=False)
 
     def calibrate(self):
         """用当前权重做一次性校准（百分位裁剪）。"""
         self.weight_quantizer.calibrate(self.weight.detach())
+        self._cached_weight = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.act_quantizer is not None:
             x = self.act_quantizer(x)
-        w = self.weight_quantizer(self.weight)
+
+        if self._cached_weight is not None:
+            w = self._cached_weight
+        else:
+            w = self.weight_quantizer(self.weight)
+            if can_cache_weight(self.weight_quantizer):
+                self._cached_weight = w.detach()
         return F.linear(x, w, self.bias)
 
     def extra_repr(self) -> str:
@@ -122,12 +146,23 @@ class QuantConv1d(nn.Module):
         self.weight_quantizer = make_quantizer(
             cfg.bits_other, cfg, per_head=False, name="conv1d.weight"
         )
+        self.register_buffer("_cached_weight", None, persistent=False)
 
     def calibrate(self):
         self.weight_quantizer.calibrate(self.weight.detach())
+        self._cached_weight = None
+
+    def quantized_weight(self):
+        """返回 Q(weight)，推理态下缓存。"""
+        if self._cached_weight is not None:
+            return self._cached_weight
+        w = self.weight_quantizer(self.weight)
+        if can_cache_weight(self.weight_quantizer):
+            self._cached_weight = w.detach()
+        return w
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.weight_quantizer(self.weight)
+        w = self.quantized_weight()
         return F.conv1d(x, w, self.bias, stride=1, padding=0, dilation=1, groups=1)
 
     def extra_repr(self) -> str:
@@ -158,12 +193,19 @@ class QuantLayerNorm(nn.Module):
         self.weight_quantizer = make_quantizer(
             cfg.bits_other, cfg, per_head=False, name="layernorm.weight"
         )
+        self.register_buffer("_cached_weight", None, persistent=False)
 
     def calibrate(self):
         self.weight_quantizer.calibrate(self.weight.detach())
+        self._cached_weight = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.weight_quantizer(self.weight)
+        if self._cached_weight is not None:
+            w = self._cached_weight
+        else:
+            w = self.weight_quantizer(self.weight)
+            if can_cache_weight(self.weight_quantizer):
+                self._cached_weight = w.detach()
         return F.layer_norm(x, self.normalized_shape, w, self.bias, self.eps)
 
     def extra_repr(self) -> str:
@@ -178,6 +220,7 @@ def set_quant_enabled(module: nn.Module, enabled: bool):
     for m in module.modules():
         if isinstance(m, UniformQuantizer):
             m.enabled = enabled
+    invalidate_weight_cache(module)
 
 
 def set_observing(module: nn.Module, observing: bool, only_uncalibrated: bool = True):
@@ -193,3 +236,4 @@ def set_observing(module: nn.Module, observing: bool, only_uncalibrated: bool = 
             m.observing = False
         else:
             m.observing = observing
+    invalidate_weight_cache(module)
