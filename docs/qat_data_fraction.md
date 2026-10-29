@@ -99,7 +99,40 @@ python scripts/quant/qat_train.py --ckpt-dir $RUN --device cuda \
 
 ---
 
-## 5. 附注：旧 config 的数据集大小写修复
+## 5. pixel 模型（L=1600）5% 数据的 3-epoch 趋势
+
+为了确认长序列上小比例数据是否同样够用，在 `experiments/new/s4d_classification/20261028_110942`
+（CICIoT2022，pixel，L=1600）上跑了 5% 分层子集、3 个 epoch（batch 8，4 GB 显存上限）：
+
+| 阶段 | 全量 test acc | Macro-F1 |
+| --- | ---: | ---: |
+| FP（参考） | 98.36% | 98.05% |
+| PTQ（paper W4A6 + qGELU） | 15.89% | 9.49% |
+| QAT epoch 1 | 68.48% | 49.56% |
+| QAT epoch 2 | **81.34%** | 63.92% |
+| QAT epoch 3 | 80.42% | **65.93%** |
+
+观察：
+
+1. **前两个 epoch 恢复很快**（15.9 → 68.5 → 81.3），3 个 epoch 走完了 82.5 pt 差距中的约 65 pt（79%）；
+2. **第 3 个 epoch 已进入平台/轻微波动**（81.3 → 80.4），距离 FP 仍有 ~18 pt，说明 pixel 上 3 epochs 不够；
+3. **Macro-F1 明显低于 accuracy**（65.9% vs 80.4%），少数类（尤其 Hydra）恢复滞后；
+4. 对比 patch 模型（L=100）：同样 5% 数据，10 epochs 可以到 98.10%，说明**序列越长，所需 QAT 步数越多**。
+
+### 运行方式与注意事项
+
+- 4 GB 显存下，单个长寿进程跑约 40–50 个 batch 后会从 ~30 s/batch 劣化到 ~110 s/batch
+  （GPU 显存 3.9/4 GB + WSL 内存压力）；本实验改为**每个 epoch 一个进程**：
+  `--init-quant <上一 epoch 的 checkpoint> --epochs 1`，优化器状态每个 epoch 重置。
+- 因此 epoch 3 是"warm start"而非连续训练，第 3 个 epoch 的轻微回落可能与此有关；
+  但总体平台趋势明确。
+- 逐 epoch 产物：`quant_qat_frac5_e3/quant_epoch1.pth`（epoch 1）、
+  `quant_qat_frac5_e3_ep2/quant_epoch1.pth`（epoch 2）、`quant_qat_frac5_e3_ep3/`（epoch 3）。
+- 若要把 pixel 跑满论文的 10 epochs，按每 epoch ~1 小时、逐 epoch 热启动，约需 10 小时。
+
+---
+
+## 6. 附注：旧 config 的数据集大小写修复
 
 patch 实验的 `config.yaml` 里写的是 `dataset: CICIot2022`，而实际目录是 `CICIoT2022`，
 导致旧实验无法直接评估。本轮已把 `experiments/**/config.yaml` 中 10 处
