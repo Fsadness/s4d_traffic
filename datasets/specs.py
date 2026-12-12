@@ -24,6 +24,8 @@ TOKENIZERS = {
     "compressed_patch": _tokenizer.CompressedPatchTokenizer,
     "packet": _tokenizer.PacketTokenizer,
     "log_compressed_packet": _tokenizer.LogCompressedPacketTokenizer,
+    "byte_grouped": _tokenizer.ByteGroupedTokenizer,
+    "uniform_packet": _tokenizer.UniformPacketTokenizer,
 }
 
 
@@ -77,6 +79,10 @@ def make_input_spec(args) -> InputSpec:
         params = {}
     elif name == "log_compressed_packet":
         params = {"segment": getattr(args, "log_compressed_segment", 64)}
+    elif name == "byte_grouped":
+        params = {}
+    elif name == "uniform_packet":
+        params = {"length": getattr(args, "uniform_length", 146)}
     else:
         raise ValueError(
             f"Unsupported tokenizer type: {name}. "
