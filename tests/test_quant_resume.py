@@ -28,6 +28,7 @@ from quant.qat import (  # noqa: E402
     build_qat_optimizer,
     capture_rng_state,
     restore_optimizer_state,
+    restore_rng_state,
     train_qat,
 )
 
@@ -148,6 +149,32 @@ class QatResumeTest(unittest.TestCase):
         self.assertEqual(len(state["history"]), 1)
         self.assertIn("train_loss", state["history"][0])
         self.assertEqual(state["meta"]["epoch"], 1)
+
+    def test_rng_restore_keeps_dataloader_shuffle_order(self):
+        """RNG 恢复后，续训首个 epoch 的 shuffle 顺序与连续训练一致。"""
+        from torch.utils.data import DataLoader, TensorDataset
+
+        dataset = TensorDataset(torch.arange(32).float().unsqueeze(1))
+
+        def order(loader):
+            batch_order = []
+            for (x,) in loader:
+                batch_order.extend(int(i) for i in x.flatten())
+            return batch_order
+
+        torch.manual_seed(1234)
+        continuous = DataLoader(dataset, batch_size=4, shuffle=True)
+        order(continuous)
+        expected = order(continuous)
+
+        torch.manual_seed(1234)
+        segmented = DataLoader(dataset, batch_size=4, shuffle=True)
+        order(segmented)
+        state = capture_rng_state()
+        torch.manual_seed(999)      # 模拟重启后的 RNG 漂移
+        torch.randn(3)
+        self.assertTrue(restore_rng_state(state))
+        self.assertEqual(order(segmented), expected)
 
     def test_legacy_checkpoint_without_training_state(self):
         """旧版本 checkpoint（无 training_state）仍能加载，且默认调用返回模型本身。"""
