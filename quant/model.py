@@ -379,32 +379,54 @@ def _is_quant_buffer(key: str) -> bool:
 #############################
 # checkpoint 存取
 #############################
-def save_quant_checkpoint(model: QuantS4DClassification, path: str, meta: dict = None):
-    """保存量化模型（含量化参数与结构信息）。"""
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "model_config": {
-                "d_input": model.backbone.encoder.in_features,
-                "d_output": model.d_output,
-                "d_model": model.d_model,
-                "n_layers": len(model.backbone.s4_layers),
-                "d_state": model.backbone.s4_layers[0].n,
-                "dropout": 0.0,          # 推理时已无意义
-                "prenorm": model.prenorm,
-            },
-            "quant_config": model.cfg.to_dict(),
-            "meta": meta or {},
+def save_quant_checkpoint(
+    model: QuantS4DClassification,
+    path: str,
+    meta: dict = None,
+    training_state: dict = None,
+):
+    """保存量化模型（含量化参数与结构信息，可选训练状态）。
+
+    `training_state` 用于断点续训，约定字段：
+        optimizer : `optimizer.state_dict()`（Adam 动量）
+        epoch     : 已完成的 epoch 数（续训从 `epoch` 之后继续）
+        history   : 到当前为止的逐 epoch 记录列表
+        rng       : `{"torch": ..., "cuda": [...]}`（torch RNG 状态）
+        args      : 本次运行的 CLI 参数（可选，便于追溯）
+    旧代码不传 `training_state` 时，保存格式与之前完全一致。
+    """
+    payload = {
+        "model": model.state_dict(),
+        "model_config": {
+            "d_input": model.backbone.encoder.in_features,
+            "d_output": model.d_output,
+            "d_model": model.d_model,
+            "n_layers": len(model.backbone.s4_layers),
+            "d_state": model.backbone.s4_layers[0].n,
+            "dropout": 0.0,          # 推理时已无意义
+            "prenorm": model.prenorm,
         },
-        path,
-    )
+        "quant_config": model.cfg.to_dict(),
+        "meta": meta or {},
+    }
+    if training_state:
+        payload["training_state"] = training_state
+    torch.save(payload, path)
 
 
-def load_quant_checkpoint(path: str, map_location="cpu") -> QuantS4DClassification:
+def load_quant_checkpoint(
+    path: str,
+    map_location="cpu",
+    with_training_state: bool = False,
+):
     """加载量化模型 checkpoint。
 
     map_location 可以是 "cpu" / "cuda" / "cuda:0"，模型会在加载完成后整体搬到该设备
     （不能直接把参数量化 buffer 混在两个设备上）。
+
+    `with_training_state=True` 时返回 `(model, state)`；`state` 为保存时写入的
+    `training_state`（缺失则为空 dict，调用方应回退为"只热启动权重"），并附带
+    `state["meta"]`。默认行为仍只返回 model，与旧调用方兼容。
     """
     ckpt = torch.load(path, map_location="cpu")
     mcfg = ckpt["model_config"]
@@ -420,6 +442,11 @@ def load_quant_checkpoint(path: str, map_location="cpu") -> QuantS4DClassificati
 
     if map_location is not None and map_location != "cpu":
         model = model.to(map_location)
+
+    if with_training_state:
+        state = dict(ckpt.get("training_state") or {})
+        state.setdefault("meta", ckpt.get("meta") or {})
+        return model, state
     return model
 
 

@@ -106,14 +106,24 @@ python scripts/quant/qat_train.py --ckpt-dir <exp> \
 最终指标仍在全量 test 集上计算。参考结果见
 [docs/qat_data_fraction.md](qat_data_fraction.md)。
 
-长任务中断后可从每 epoch 的 checkpoint 继续（优化器状态会重置）：
+**断点续训**：每个 epoch 结束都会写 `<out_dir>/quant_epochN.pth`，其中除权重与量化参数外，
+还包含 **Adam 动量、已完成 epoch 数、history 与 torch/CUDA RNG 状态**。中断后用
+`--init-quant` 指向该文件即可原地接续（不再是从头热身）：
 
 ```bash
 python scripts/quant/qat_train.py --ckpt-dir <exp> \
-    --init-quant <exp>/quant_qat_<tag>/quant_epoch1.pth \
+    --init-quant <exp>/quant_qat_<tag>/quant_epoch2.pth \
     --train-fraction 0.05 --epochs 2 --batch-size 8 --eval-batch-size 8 \
-    --num-workers 0 --max-eval-samples 0 --eval-every-epoch --tag warm2
+    --num-workers 0 --max-eval-samples 0 --eval-every-epoch --tag frac5
 ```
+
+- `--epochs` 是**本次运行**的轮数：上例接着已完成的 2 轮再跑 2 轮，日志与文件名从 `epoch 3` 开始；
+- checkpoint 文件名使用**全局 epoch 编号**，续训不会覆盖已有的 `quant_epoch1/2.pth`；
+- `qat_report.json` 的 `history` 是拼接后的完整曲线，并记录 `resumed_from` / `start_epoch` / `total_epochs`；
+- 旧版本保存的 checkpoint（没有 `training_state`）仍可加载，但会回退为“只热启动权重”，
+  日志会明确打印 `Adam 动量: 缺失`；
+- 优化器参数组不匹配（例如中途改了 `param_mode`）时只告警、不中断训练；
+- 续训的首个 epoch 前会恢复 RNG，因此 `shuffle=True` 的采样顺序与连续训练一致。
 
 ### 2.5 推理缓存（PTQ / eval 加速）
 

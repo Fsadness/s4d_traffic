@@ -50,7 +50,11 @@ from quant.model import (                                           # noqa: E402
     load_quant_checkpoint,
     save_quant_checkpoint,
 )
-from quant.qat import train_qat                                   # noqa: E402
+from quant.qat import (                                           # noqa: E402
+    build_qat_optimizer,
+    capture_rng_state,
+    train_qat,
+)
 
 
 #############################
@@ -71,9 +75,11 @@ def parse_args():
     add_quant_args(parser)
 
     # 训练
-    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=10,
+                        help="本次运行训练多少个 epoch（续训时在已完成轮数之后累加）")
     parser.add_argument("--init-quant", type=str, default=None,
-                        help="从已保存的量化 checkpoint 热启动（跳过 PTQ 构建/校准，用于中断后继续）")
+                        help="从已保存的量化 checkpoint 续训：恢复权重、量化参数、"
+                             "Adam 动量、RNG 与 epoch 计数；旧 checkpoint 自动回退为只热启动权重")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--grad-clip", type=float, default=1000.0)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -169,13 +175,31 @@ def main():
         train_loader = make_loader(shuffle=True, **train_loader_kwargs)
         subset_stats = {"fraction": 1.0, "total": None, "per_class": None}
 
-    # ---- 构建 + 校准（PTQ 起点），或从已有量化 checkpoint 热启动 ----
+    # ---- 构建 + 校准（PTQ 起点），或从已有 checkpoint 续训 ----
+    start_epoch = 0
+    prev_history = []
+    resume_state = {}
+
     if args.init_quant:
-        model = load_quant_checkpoint(args.init_quant, map_location="cpu").to(device)
+        model, resume_state = load_quant_checkpoint(
+            args.init_quant, map_location="cpu", with_training_state=True
+        )
+        model = model.to(device)
         model.set_quantization(True)
         model.set_observing(False)
         before = {"acc": None, "loss": None}
-        print(f"\n[Warm start] {args.init_quant}")
+
+        start_epoch = int(resume_state.get("epoch") or 0)
+        prev_history = list(resume_state.get("history") or [])
+        has_optim = bool(resume_state.get("optimizer"))
+        has_rng = bool(resume_state.get("rng"))
+        print(f"\n[Resume] {args.init_quant}")
+        print(f"         已完成 {start_epoch} epoch | Adam 动量: "
+              f"{'已恢复' if has_optim else '缺失（将从零开始）'} | RNG: "
+              f"{'已恢复' if has_rng else '缺失'}")
+        if not has_optim:
+            print("         提示：该 checkpoint 由旧版本保存，只能热启动权重；"
+                  "本版本保存的 quant_epochN.pth 才含优化器状态")
     else:
         model = build_quant_model(fp_state_dict, qcfg=qcfg).to(device)
         calibrate_model(model, calib_loader, device=device, max_batches=args.calib_batches)
@@ -184,8 +208,16 @@ def main():
         print(f"\n[PTQ] acc={before['acc']:.2f}% | loss={before['loss']:.4f}")
 
     # ---- QAT ----
+    # 优化器在循环外创建并复用：逐 epoch 存档时需要拿到 Adam 动量
+    optimizer = build_qat_optimizer(model, lr=args.lr)
+    history_all = list(prev_history)
+
     def save_epoch(model, epoch, record):
-        """每个 epoch 落一个 checkpoint，长任务崩溃时仍可评估已有进度。"""
+        """每个 epoch 落一个 checkpoint（含优化器/RNG/历史），可断点续训。
+
+        `epoch` 是全局序号（已含续训偏移），所以文件名不会互相覆盖。
+        """
+        history_all.append(record)
         path = os.path.join(out_dir, f"quant_epoch{epoch + 1}.pth")
         save_quant_checkpoint(
             model,
@@ -195,6 +227,13 @@ def main():
                 "strategy": label,
                 "epoch": epoch + 1,
                 "val_acc": record.get("val_acc"),
+            },
+            training_state={
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch + 1,
+                "history": list(history_all),
+                "rng": capture_rng_state(),
+                "args": vars(args),
             },
         )
         print(f"[epoch {epoch + 1}] saved {path}")
@@ -211,6 +250,10 @@ def main():
         val_loader=monitor_loader,
         max_val_batches=None,
         epoch_callback=save_epoch,
+        start_epoch=start_epoch,
+        optimizer=optimizer,
+        optimizer_state=resume_state.get("optimizer"),
+        rng_state=resume_state.get("rng"),
     )
     elapsed = time.time() - t0
 
@@ -222,6 +265,7 @@ def main():
     print(f"[mem] {format_memory(mem)}")
 
     # ---- 保存 ----
+    full_history = list(prev_history) + history
     save_quant_checkpoint(
         model,
         os.path.join(out_dir, "quant_best.pth"),
@@ -231,6 +275,13 @@ def main():
             "strategy": label,
             "ptq_acc": before["acc"],
             "qat_acc": after["acc"],
+        },
+        training_state={
+            "optimizer": optimizer.state_dict(),
+            "epoch": start_epoch + len(history),
+            "history": full_history,
+            "rng": capture_rng_state(),
+            "args": vars(args),
         },
     )
 
@@ -242,7 +293,10 @@ def main():
         "describe": qcfg.describe(),
         "ptq": before,
         "qat": after,
-        "history": history,
+        "history": full_history,
+        "resumed_from": args.init_quant,
+        "start_epoch": start_epoch,
+        "total_epochs": start_epoch + len(history),
         "memory": mem,
         "elapsed_s": elapsed,
         "train_subset": subset_stats,
