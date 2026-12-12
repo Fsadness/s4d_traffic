@@ -62,10 +62,11 @@ def build_parser():
     parser.add_argument("--kernel_type", default="conv", choices=["conv", "recurrent"], help="S4D kernel 类型（推理时可与训练不同）")
 
     # Tokenizer
-    parser.add_argument("--tokenizer", type=str, default="pixel", choices=["pixel", "patch", "compressed_patch", "packet", "log_compressed_packet"], help="Tokenizer")
+    parser.add_argument("--tokenizer", type=str, default="pixel", choices=["pixel", "patch", "compressed_patch", "packet", "log_compressed_packet", "byte_grouped", "uniform_packet"], help="Tokenizer")
     parser.add_argument("--patch_size", type=int, default=4, help="Patch size")
     parser.add_argument("--compressed_size", type=int, default=2, help="Compressed patch size")
     parser.add_argument("--log_compressed_segment", type=int, default=64, help="Log-compressed segment size")
+    parser.add_argument("--uniform_length", type=int, default=146, help="UniformPacketTokenizer token count")
 
     # Training
     parser.add_argument("--epochs", default=100, type=int, help="Training epochs")

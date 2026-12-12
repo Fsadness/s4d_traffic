@@ -34,6 +34,7 @@ class Model(nn.Module):
         streaming=False,
         early_stop_strategy=None,
         debug=True,
+        record_history=False,
     ):
         super().__init__()
 
@@ -48,6 +49,9 @@ class Model(nn.Module):
         self.prenorm = prenorm
         self.streaming = streaming
         self.debug = debug
+        # 逐步 confidence history 会每步触发 device->CPU 同步，默认关闭；
+        # 只有显式做轨迹分析时才打开（--record-history）。
+        self.record_history = bool(record_history)
 
         # Backbone
         self.backbone = S4DBackbone(
@@ -105,6 +109,13 @@ class Model(nn.Module):
         self._final_logits = torch.zeros(batch_size, self.d_output, device=device)
         self._confidence_history = []
 
+        # 策略状态必须按序列重置；否则同一 batch size 的后续 batch 会继承
+        # 上一个 batch 的 count/stopped（早期实现的致命 bug）。
+        if self.early_stop_strategy is not None and hasattr(
+            self.early_stop_strategy, "reset"
+        ):
+            self.early_stop_strategy.reset(batch_size, total_steps, device)
+
     def forward_step(self, x_t):
         """单步推理。
 
@@ -124,19 +135,16 @@ class Model(nn.Module):
             self.reset_state(batch_size, device)
 
         # Forward step and pooling
-        torch.cuda.nvtx.range_push("pooling")
         self._pool_sum.add_(self.backbone.forward_step(x_t))  # (B, d_model)
-        torch.cuda.nvtx.range_pop()
 
         # decoder
-        torch.cuda.nvtx.range_push("decoder")
         logits = self.decoder(self._pool_sum / (self._currrent_step + 1))  # (B, d_output)
-        torch.cuda.nvtx.range_pop()
 
         # Early stop strategy
         if self.early_stop_strategy is not None:
             should_stop, info = self.early_stop_strategy.should_stop(
-                logits, self._currrent_step, self._total_steps
+                logits, self._currrent_step, self._total_steps,
+                return_info=self.debug,
             )
 
             # Update active mask
@@ -152,11 +160,12 @@ class Model(nn.Module):
 
         all_stop = self._active_mask.all().item()
 
-        # Update confidence history
+        # Update confidence history（默认关闭：每步 .cpu() 会强制同步）
         if self.debug:
             probs = torch.softmax(logits, dim=-1)
             confidence, prediction = probs.max(dim=-1)
-            self._confidence_history.append(confidence.detach().cpu())
+            if self.record_history:
+                self._confidence_history.append(confidence.detach().cpu())
             return logits, all_stop, {
                 'prediction': prediction,
                 'confidence': confidence,
@@ -166,6 +175,87 @@ class Model(nn.Module):
             }
         else:
             return logits, all_stop, None
+
+    def _step_compact(self, x_t, t):
+        """在压缩后的 active batch 上执行一步（ragged batching 用）。"""
+        self._pool_sum.add_(self.backbone.forward_step(x_t))
+        return self.decoder(self._pool_sum / (t + 1))
+
+    @torch.no_grad()
+    def forward_stream_ragged(self, x, early_stop=True, sync_every=1):
+        """ragged batching：已退出样本从 active batch 中移除，真实减少计算。
+
+        与 `_forward_stream` 的区别：后者为了保持 batch 形状，已退出样本仍参与
+        backbone 计算，因此步数下降 ≠ 延迟下降。这里切片 SSM state、pool_sum
+        与策略状态，退出样本不再计算；batch 会逐步缩小。
+
+        `sync_every > 1` 时每 k 步才做一次 device->host 同步与压缩，把手写的
+        per-step `.item()/.all()` 同步开销摊薄（代价是最多多算 k-1 步）。
+        """
+        batch_size, length, _ = x.shape
+        device = x.device
+        self.reset_state(batch_size, device, total_steps=length)
+
+        active = torch.arange(batch_size, device=device)
+        self._pool_sum = self._pool_sum[active]
+        final = self._final_logits
+        stop_step = self._stop_step
+        prev_stop = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+        for t in range(length):
+            if active.numel() == 0:
+                break
+            x_t = x[:, t] if active.numel() == batch_size else x[active, t]
+            logits = self._step_compact(x_t, t)
+            # 已退出但尚未压缩的样本不再更新 final logits，保证“退出时刻”语义
+            keep_final = ~prev_stop
+            final[active[keep_final]] = logits[keep_final]
+
+            if self.early_stop_strategy is not None:
+                stop, _ = self.early_stop_strategy.should_stop(
+                    logits, t, length, return_info=False
+                )
+            else:
+                stop = torch.zeros(active.numel(), dtype=torch.bool, device=device)
+            if not early_stop:
+                stop = torch.zeros_like(stop)
+
+            # 记录首次退出的步数；不在热循环里做 .any() 同步
+            newly = stop & ~prev_stop
+            stop_step[active[newly]] = t
+            prev_stop = stop
+
+            if sync_every > 1 and (t + 1) % sync_every != 0 and t != length - 1:
+                continue
+
+            keep = ~stop
+            if not bool(keep.all()):
+                active = active[keep]
+                self._pool_sum = self._pool_sum[keep]
+                self.backbone.select_active(keep)
+                prev_stop = prev_stop[keep]
+                if self.early_stop_strategy is not None and hasattr(
+                    self.early_stop_strategy, "select_active"
+                ):
+                    self.early_stop_strategy.select_active(keep)
+
+        if active.numel() > 0:
+            stop_step[active] = length - 1
+
+        self._currrent_step = length
+        self._active_mask = torch.ones(batch_size, dtype=torch.bool, device=device)
+
+        if self.debug:
+            probs = torch.softmax(final, dim=-1)
+            confidence, prediction = probs.max(dim=-1)
+            return final, {
+                'prediction': prediction,
+                'confidence': confidence,
+                'stop_step': stop_step,
+                'steps': stop_step + 1,
+                'confidence_history': self._confidence_history,
+            }
+        return final, None
 
     def _forward_stream(self, x, early_stop=True):
         """整段序列的流式前向：逐时间步调用 forward_step，可被策略提前结束。"""
@@ -185,18 +275,36 @@ class Model(nn.Module):
             self._final_logits[~self._active_mask] = logits[~self._active_mask]
             self._stop_step[~self._active_mask] = self._currrent_step - 1
 
+        # 注意：必须返回 `_final_logits`，而不是循环最后一轮的 `logits`。
+        # 早退样本的预测应固定在退出时刻；否则 test.py 报的“早退精度”是错的。
         if self.debug:
             probs = torch.softmax(self._final_logits, dim=-1)
             confidence, prediction = probs.max(dim=-1)
 
-            return logits, {
+            return self._final_logits, {
                 'prediction': prediction,
                 'confidence': confidence,
                 'stop_step': self._stop_step,
+                'steps': self._stop_step + 1,
                 'confidence_history': self._confidence_history,
             }
         else:
-            return logits, None
+            return self._final_logits, None
+
+    def export_folded(self):
+        """导出 batch=1 fast 模型所需的折叠常量。
+
+        只读；要求 `eval()` / `prepare_for_inference()` 已经执行。
+        """
+        bb = self.backbone.export_folded()
+        return {
+            "backbone": bb,
+            "decoder_w": self.decoder.weight.detach().clone(),
+            "decoder_b": self.decoder.bias.detach().clone(),
+            "d_model": int(self.d_model),
+            "d_output": int(self.d_output),
+            "n_layers": len(self.backbone.s4_layers),
+        }
 
     def get_statistics(self):
         if self._stop_step is None:
@@ -215,6 +323,38 @@ class Model(nn.Module):
             'stop_step': self._stop_step,
             'confidence_history': self._confidence_history,
         }
+
+    # ------------------------------------------------------------------
+    # 前缀 logits（轨迹提取用）
+    # ------------------------------------------------------------------
+    def forward_prefix_logits(self, x):
+        """(B, L, d_input) -> (B, L, d_output)：每步 prefix-mean 的 logits。
+
+        对 `kernel_type='recurrent'` 与逐步 `forward_step` 数学等价：
+        backbone 的 LayerNorm/GLU 都是逐位置运算，prefix mean 只是对位置维求平均。
+        这条路径没有逐步 Python 循环与 device 同步，适合一次性 dump 轨迹。
+        """
+        feats = self.backbone(x)                      # (B, L, d_model)
+        length = feats.size(1)
+        denom = torch.arange(1, length + 1, device=feats.device,
+                             dtype=feats.dtype).view(1, length, 1)
+        prefix = feats.cumsum(dim=1) / denom          # (B, L, d_model)
+        return self.decoder(prefix)                   # (B, L, d_output)
+
+    @torch.no_grad()
+    def forward_step_logits(self, x):
+        """(B, L, d_input) -> (B, L, d_output)：逐步递推的精确 logits。
+
+        与 `forward_step` 使用完全相同的算子与形状，但去掉策略判断、debug
+        字典与每步 `.item()` 同步，因此适合一次性 dump 轨迹。
+        """
+        batch_size, length, _ = x.shape
+        self.reset_state(batch_size, x.device, total_steps=length)
+        outputs = []
+        for t in range(length):
+            self._pool_sum.add_(self.backbone.forward_step(x[:, t]))
+            outputs.append(self.decoder(self._pool_sum / (t + 1)))
+        return torch.stack(outputs, dim=1)
 
     # ------------------------------------------------------------------
     # 前向

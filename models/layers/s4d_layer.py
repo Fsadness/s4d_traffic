@@ -58,6 +58,18 @@ class S4DLayer(nn.Module):
     def reset_state(self, batch_size, device):
         """Reset the state of the recurrent kernel."""
         self.kernel.reset_state(batch_size, device)
+
+    def export_folded(self):
+        """导出 batch=1 推理的折叠常量（需先 prepare_for_inference）。"""
+        if getattr(self, "linear_weight", None) is None:
+            raise RuntimeError("prepare_for_inference() must be called before export_folded()")
+        out = self.kernel.export_folded()
+        out.update(
+            D=self.D.detach().clone(),
+            W=self.linear_weight.detach().clone(),
+            b=self.linear_bias.detach().clone(),
+        )
+        return out
     
     def forward_step(self, u_t):
         """ Forward step for recurrent kernel. Input and output shape (B, H) """

@@ -44,7 +44,7 @@ from engine.metrics import (
     plot_confusion_matrix,
     write_classification_report,
 )
-from policies import build_exit_policy
+from policies import build_exit_policy, build_policy_from_args
 
 
 ###############################################################################
@@ -62,6 +62,36 @@ parser.add_argument("--kernel", type=str, default="conv", choices=["conv", "recu
                     help="full 模式下使用的核（stream 模式固定 recurrent）")
 parser.add_argument("--max_samples", type=int, default=None,
                     help="每个 split 随机抽样至多 N 个样本（固定 seed=0，便于复现；None 表示全量）")
+parser.add_argument("--split", type=str, default="test", choices=["test", "valid"],
+                    help="评估 split；调参必须用 valid，test 只在冻结参数后评一次")
+parser.add_argument("--exit-policy", type=str, default="none",
+                    choices=["none", "conf-static", "margin-static", "combo-static",
+                             "conf-annealed", "conf-3stage"],
+                    help="stream 模式的早退策略")
+parser.add_argument("--tau", type=float, default=0.99, help="conf-static 阈值")
+parser.add_argument("--tau-margin", type=float, default=0.8,
+                    help="margin-static / combo 的 margin 阈值")
+parser.add_argument("--tau-conf", type=float, default=0.98, help="combo 的 conf 阈值")
+parser.add_argument("--tau-hi", type=float, default=0.999, help="conf-annealed 的起始阈值")
+parser.add_argument("--tau-lo", type=float, default=0.95, help="conf-annealed 的终止阈值")
+parser.add_argument("--gamma", type=float, default=1.0, help="conf-annealed 的幂律指数")
+parser.add_argument("--beta", type=float, default=None,
+                    help="[deprecated] 旧指数退火参数，已忽略")
+parser.add_argument("--patience", type=int, default=3, help="连续满足条件的步数 n")
+parser.add_argument("--rho-min", type=float, default=0.10, help="warm-up 比例")
+parser.add_argument("--rho-max", type=float, default=1.0, help="硬预算比例")
+parser.add_argument("--stable-pred", action="store_true",
+                    help="要求最近 n 步预测类别一致")
+parser.add_argument("--tau1", type=float, default=0.999, help="conf-3stage 前段阈值")
+parser.add_argument("--tau2", type=float, default=0.99, help="conf-3stage 中段阈值")
+parser.add_argument("--tau3", type=float, default=0.95, help="conf-3stage 后段阈值")
+parser.add_argument("--n1", type=int, default=5, help="conf-3stage 前段窗口")
+parser.add_argument("--n2", type=int, default=3, help="conf-3stage 中段窗口")
+parser.add_argument("--n3", type=int, default=2, help="conf-3stage 后段窗口")
+parser.add_argument("--b1", type=float, default=0.35, help="conf-3stage 第一阶段边界")
+parser.add_argument("--b2", type=float, default=0.70, help="conf-3stage 第二阶段边界")
+parser.add_argument("--record-history", action="store_true",
+                    help="记录逐步 confidence history（每步 device->CPU，慢；默认关闭）")
 args = parser.parse_args()
 
 exp_dir = os.path.abspath(args.exp_dir)
@@ -72,12 +102,13 @@ config_path = os.path.join(exp_dir, "config.yaml")
 assert os.path.isfile(best_pth), f"best.pth 不存在: {best_pth}"
 assert os.path.isfile(config_path), f"config.yaml 不存在: {config_path}"
 
+split_suffix = "" if args.split == "test" else f"_{args.split}"
 if args.mode == "stream":
-    eval_dir = os.path.join(exp_dir, "evaluation_stream")
+    eval_dir = os.path.join(exp_dir, f"evaluation_stream{split_suffix}")
 elif args.kernel == "recurrent":
-    eval_dir = os.path.join(exp_dir, "evaluation_recurrent")
+    eval_dir = os.path.join(exp_dir, f"evaluation_recurrent{split_suffix}")
 else:
-    eval_dir = os.path.join(exp_dir, "evaluation")
+    eval_dir = os.path.join(exp_dir, f"evaluation{split_suffix}")
 os.makedirs(eval_dir, exist_ok=True)
 
 
@@ -110,12 +141,12 @@ device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
 # 构建数据集（仅需 testloader，由共用加载器完成）
 ###############################################################################
 
-print(f"==> Loading dataset: {cfg.dataset} ...")
-test_bundle = build_loaders(cfg, splits=("test",), max_samples=args.max_samples)["test"]
+print(f"==> Loading dataset: {cfg.dataset} (split={args.split}) ...")
+test_bundle = build_loaders(cfg, splits=(args.split,), max_samples=args.max_samples)[args.split]
 testloader = test_bundle.loader
 num_classes = test_bundle.num_classes
 class_names = test_bundle.class_names
-print(f"    Classes: {num_classes} | Test samples: {len(testloader.dataset)}")
+print(f"    Classes: {num_classes} | {args.split} samples: {len(testloader.dataset)}")
 
 
 ###############################################################################
@@ -155,9 +186,16 @@ model_kwargs = dict(
 
 policy = None
 if args.mode == "stream":
-    # 当前阶段策略为空实现：始终返回 False，即"不早退"
-    policy = build_exit_policy("none")
-    model_kwargs.update(streaming=True, early_stop_strategy=policy, debug=True)
+    # `none` 也构建成显式策略对象，保证 stop_step 与 streaming 统计口径一致。
+    policy = build_policy_from_args(args)
+    if policy is None:
+        policy = build_exit_policy("none")
+    model_kwargs.update(
+        streaming=True,
+        early_stop_strategy=policy,
+        debug=True,
+        record_history=args.record_history,
+    )
 
 model = ModelClass(**model_kwargs)
 print(f"    d_input: {d_input} | d_output: {num_classes}")
@@ -283,11 +321,20 @@ streaming = None
 if args.mode == "stream" and stream_steps:
     steps = np.asarray(stream_steps, dtype=np.int64) + 1
     total_steps = int(getattr(model, "_total_steps", 0) or steps.max())
+    q = np.percentile(steps, [50, 90, 95, 99]).tolist()
     streaming = {
         "policy": policy.describe(),
+        "policy_state": policy.state_dict(),
+        "split": args.split,
         "total_steps": total_steps,
         "avg_steps": round(float(steps.mean()), 2),
+        "p50_steps": round(float(q[0]), 2),
+        "p90_steps": round(float(q[1]), 2),
+        "p95_steps": round(float(q[2]), 2),
+        "p99_steps": round(float(q[3]), 2),
+        "work_pct": round(100.0 * float(steps.mean()) / max(total_steps, 1), 2),
         "early_exit_ratio": round(float((steps < total_steps).mean()), 4),
+        "exit_accuracy": round(float(overall["accuracy"]), 4),
     }
 
 
@@ -298,6 +345,7 @@ if args.mode == "stream" and stream_steps:
 print("\n" + "=" * 60)
 print(f"  Experiment : {exp_dir}")
 print(f"  Dataset    : {cfg.dataset}")
+print(f"  Split      : {args.split}")
 print(f"  Model      : {model_name} ({args.mode})")
 print(f"  Device     : {device}")
 print("=" * 60)
@@ -314,7 +362,10 @@ print(f"  Throughput         : {overall['throughput_samples_per_sec']:.1f} sampl
 if streaming is not None:
     print("-" * 60)
     print(f"  Exit Policy        : {streaming['policy']}")
-    print(f"  Avg Steps          : {streaming['avg_steps']:.1f} / {streaming['total_steps']}")
+    print(f"  Avg Steps          : {streaming['avg_steps']:.1f} / {streaming['total_steps']}"
+          f"  ({streaming['work_pct']:.1f}% work)")
+    print(f"  P50/P90/P95/P99    : {streaming['p50_steps']:.0f} / {streaming['p90_steps']:.0f}"
+          f" / {streaming['p95_steps']:.0f} / {streaming['p99_steps']:.0f}")
     print(f"  Early Exit Ratio   : {streaming['early_exit_ratio'] * 100:.2f}%")
 print("=" * 60)
 

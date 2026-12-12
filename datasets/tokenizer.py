@@ -128,6 +128,41 @@ class LogCompressedPacketTokenizer:
         compressed_tokens = torch.cat(outputs, dim=0)  # (total_compressed_len, packet_count)
 
         return compressed_tokens
+
+
+class ByteGroupedTokenizer:
+    """1600 B -> 320 tokens, each 5 consecutive bytes (within-packet grouping)."""
+    def __init__(self, packet_count=5, packet_size=320, group=5):
+        self.packet_count = packet_count
+        self.packet_size = packet_size
+        self.group = group
+        self.d_input = group
+
+    def seq_len(self, height=None, width=None):
+        return (self.packet_count * self.packet_size) // self.group
+
+    def __call__(self, x):
+        # x: (1,H,W) with H*W=1600
+        flat = x.reshape(-1)
+        return flat.reshape(-1, self.group)
+
+
+class UniformPacketTokenizer:
+    """1600 B -> length tokens, each 5 packets at uniformly spaced offsets."""
+    def __init__(self, packet_count=5, packet_size=320, length=146):
+        self.packet_count = packet_count
+        self.packet_size = packet_size
+        self.length = length
+        self.d_input = packet_count
+
+    def seq_len(self, height=None, width=None):
+        return self.length
+
+    def __call__(self, x):
+        packets = x.reshape(self.packet_count, self.packet_size)
+        idx = torch.linspace(0, self.packet_size - 1, self.length).round().long()
+        return packets[:, idx].t()
+
 if __name__ == "__main__":
 
     import torch
