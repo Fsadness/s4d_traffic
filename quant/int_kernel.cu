@@ -153,7 +153,8 @@ __global__ void layer_int8_opt_kernel(
     const int* __restrict__ bbr, const int* __restrict__ bbi,
     const int* __restrict__ ccr, const int* __restrict__ cci,
     const int* __restrict__ zh, const int* __restrict__ qmin,
-    const int* __restrict__ qmax, const float* __restrict__ sy,
+    const int* __restrict__ qmax, const int* __restrict__ clip,
+    const float* __restrict__ sy,
     float* __restrict__ out,
     int B, int H, int NH, int L, int F) {
   int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -175,6 +176,7 @@ __global__ void layer_int8_opt_kernel(
   const int zhh = zh[h];
   const int qmn = qmin[h];
   const int qmx = qmax[h];
+  const int clh = clip[h];
   const int half = 1 << (F - 1);
   int hr = 0, hi = 0;
   const long base = (long)(b * H + h) * L;
@@ -182,6 +184,10 @@ __global__ void layer_int8_opt_kernel(
     int uc = (int)ucode[base + t];
     int numr = ar_e * hr - ai_e * hi + br_e * uc + bb_r;
     int numi = ar_e * hi + ai_e * hr + bi_e * uc + bb_i;
+    if (clh > 0) {
+      numr = max(-clh, min(clh, numr));
+      numi = max(-clh, min(clh, numi));
+    }
     int qr = (numr + half) >> F;
     int qi = (numi + half) >> F;
     qr = max(qmn, min(qmx, qr + zhh));
@@ -251,7 +257,7 @@ extern "C" int s4d_launch_int8_opt(
     const int* bbr, const int* bbi,
     const int* ccr, const int* cci,
     const int* zh, const int* qmin, const int* qmax,
-    const float* sy, float* out, void* stream) {
+    const int* clip, const float* sy, float* out, void* stream) {
   if (NH > 32) return 1;
   int warps = B * H;
   int threads = 128;
@@ -259,6 +265,6 @@ extern "C" int s4d_launch_int8_opt(
   cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
   layer_int8_opt_kernel<<<blocks, threads, 0, st>>>(
       ucode, aer, aei, ber, bei, bbr, bbi, ccr, cci,
-      zh, qmin, qmax, sy, out, B, H, NH, L, F);
+      zh, qmin, qmax, clip, sy, out, B, H, NH, L, F);
   return (int)cudaGetLastError();
 }

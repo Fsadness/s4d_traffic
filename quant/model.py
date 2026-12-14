@@ -88,6 +88,14 @@ class QuantS4DLayer(nn.Module):
             u, self.D, self.dropout, self.activation, self.output_linear, self.transposed
         )
 
+    def forward_with_y(self, u, y):
+        """用外部递推 kernel 给出的 C 读出 y 完成层尾（D/激活/Conv/GLU）。"""
+        D_q = self.kernel.quantized_D(self.D)
+        y = y + u * D_q.unsqueeze(-1)
+        y = self.dropout(self.activation(y))
+        y = self.kernel._quantize_activations(y, "gelu")
+        return self.kernel._quantized_output_linear(y, self.output_linear)
+
     def forward_step(self, u, state=None):
         """单步前向：u (B, H) -> (B, H)。
 
@@ -172,19 +180,30 @@ class QuantS4DBackbone(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """输入 (B, L, d_input)，输出 (B, L, d_model)。"""
+        return self.forward_with_recurrence(x, None)
+
+    def forward_with_recurrence(self, x: torch.Tensor, recurrence_fn=None):
+        """与 forward 相同，但每层递推可由外部函数 `recurrence_fn(i, z)` 提供。
+
+        `recurrence_fn` 返回 (B,H,L) 的 C 读出 y；层尾仍走 `layer.forward_with_y`。
+        """
         x = self.encoder(x)                    # (B, L, d_model)
         x = x.transpose(-1, -2)                # (B, d_model, L)
         if self.cfg.quantize_activations and self._active(self.q_in):
             x = self.q_in(x)
 
-        for layer, norm, dropout, q_block in zip(
+        for i, (layer, norm, dropout, q_block) in enumerate(zip(
             self.s4_layers, self.norms, self.dropouts, self.q_blocks
-        ):
+        )):
             z = x
             if self.prenorm:
                 z = norm(z.transpose(-1, -2)).transpose(-1, -2)
 
-            z, _ = layer(z)                    # 量化递推 S4D
+            if recurrence_fn is None:
+                z, _ = layer(z)                # 量化递推 S4D
+            else:
+                y = recurrence_fn(i, z)        # 外部递推（B0/B1 kernel）
+                z = layer.forward_with_y(z, y)
 
             if self.training:
                 z = dropout(z)
@@ -339,6 +358,14 @@ class QuantS4DClassification(nn.Module):
         if self.cfg.quantize_activations and (self.q_head.enabled or self.q_head.observing):
             x = self.q_head(x)
         return self.decoder(x)
+
+    def forward_with_recurrence(self, x: torch.Tensor, recurrence_fn):
+        """整段前向，但 SSM 递推由外部 kernel 提供（B2 用）。"""
+        feats = self.backbone.forward_with_recurrence(x, recurrence_fn)
+        pooled = feats.mean(dim=1)
+        if self.cfg.quantize_activations and self._active(self.q_head):
+            pooled = self.q_head(pooled)
+        return self.decoder(pooled)
 
     #########################
     # 量化相关工具

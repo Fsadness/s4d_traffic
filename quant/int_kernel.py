@@ -38,7 +38,7 @@ def _lib():
     lib.s4d_launch_int8.restype = I
     lib.s4d_launch_int8_opt.argtypes = [
         I, I, I, I, I,
-        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
     ]
     lib.s4d_launch_int8_opt.restype = I
     _LIB = lib
@@ -143,7 +143,7 @@ def int8_layer(u_code, ar, ai, br, bi, cr, ci,
 
 
 def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
-                   zh, qmin, qmax, sy, F, stream=None):
+                   zh, qmin, qmax, sy, F, clip=None, stream=None):
     """优化版 int8 递推：有效权重/零点已折叠（见 int_kernel.cu）。"""
     u_code = _i8(u_code)
     B, H, L = u_code.shape
@@ -164,6 +164,11 @@ def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
     u_t = _i8(u_code)
     keep.append(u_t)
     zh_t, qmn_t, qmx_t = i32(zh), i32(qmin), i32(qmax)
+    if clip is None:
+        clip_t = torch.zeros(H, dtype=torch.int32, device=u_code.device)
+        keep.append(clip_t)
+    else:
+        clip_t = i32(clip)
     sy_t = _f32(sy).reshape(-1); keep.append(sy_t)
     err = _lib().s4d_launch_int8_opt(
         B, H, NH, L, int(F),
@@ -171,6 +176,7 @@ def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
         p32(aer), p32(aei), p32(ber), p32(bei),
         p32(bbr), p32(bbi), p32(ccr), p32(cci),
         _ptr(zh_t), _ptr(qmn_t), _ptr(qmx_t),
+        _ptr(clip_t),
         _ptr(sy_t), _ptr(out), _stream(stream),
     )
     if err:

@@ -27,6 +27,7 @@ import torch  # noqa: E402
 from fast_exit.quant_convert import build_quant_source_model  # noqa: E402
 from quant.data import load_experiment_config, make_loader  # noqa: E402
 from quant.int_kernel import fp32_layer, int8_layer, int8_layer_opt  # noqa: E402
+from quant.int_backend import int8_clip_code  # noqa: E402
 from quant.model import load_quant_checkpoint  # noqa: E402
 
 
@@ -162,7 +163,7 @@ def ref_fp(u, p, fake=False, clip=50.0):
 
 
 @torch.no_grad()
-def ref_int8(u_code, p, F):
+def ref_int8(u_code, p, F, clip_code=None):
     B, H, L = u_code.shape
     NH = p["ar"].shape[1]
     ar = p["ar"].to(torch.int64) - p["za"][:, None]
@@ -183,6 +184,10 @@ def ref_int8(u_code, p, F):
         xbi = bi.unsqueeze(0) * uc.unsqueeze(-1)
         numr = p["MA"].view(1, -1, 1) * xar + p["MB"].view(1, -1, 1) * xbr
         numi = p["MA"].view(1, -1, 1) * xai + p["MB"].view(1, -1, 1) * xbi
+        if clip_code is not None and int(clip_code) > 0:
+            c = int(clip_code)
+            numr = torch.clamp(numr, -c, c)
+            numi = torch.clamp(numi, -c, c)
         qr = (numr + half) >> F
         qi = (numi + half) >> F
         z = p["zh"].view(1, -1, 1)
@@ -231,6 +236,8 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--fixed-point-bits", type=int, default=0,
                     help="0=按 int32 安全上界自动选；>0 强制指定")
+    ap.add_argument("--clip", type=float, default=50.0,
+                    help="int8 kernel 的 clip(±clip)；0=关闭；默认 50（cfg.state_clip）")
     args = ap.parse_args()
 
     device = args.device
@@ -249,6 +256,9 @@ def main():
         F = min(safe_fixed_bits(k, p) for k, p in zip(kernels, tmp))
     print(f"fixed-point F={F}", flush=True)
     params = [layer_params(k, F) for k in kernels]
+    clip_codes = [int8_clip_code(p["sx"], F, args.clip) for p in params]
+    print(f"clip={args.clip} active_heads={sum(int((c > 0).sum()) for c in clip_codes)}",
+          flush=True)
 
     results = []
     for B in [int(x) for x in args.batch_sizes.split(",")]:
@@ -278,7 +288,7 @@ def main():
         p0 = params[0]
         y_fp_ref = ref_fp(u0, p0, fake=False)
         y_fk_ref = ref_fp(u0, p0, fake=True)
-        y_i8_ref = ref_int8(uc0, p0, F)
+        y_i8_ref = ref_int8(uc0, p0, F, clip_code=clip_codes[0])
         y_fp = fp32_layer(u0, p0["arf"], p0["aif"], p0["brf"], p0["bif"],
                           p0["crf"], p0["cif"], fake=False)
         y_fk = fp32_layer(u0, p0["arf"], p0["aif"], p0["brf"], p0["bif"],
@@ -292,6 +302,7 @@ def main():
             uc0, p0["aer"], p0["aei"], p0["ber"], p0["bei"],
             p0["bbr"], p0["bbi"], p0["ccr"], p0["cci"],
             p0["zh"], p0["qmin"], p0["qmax"], p0["sy"], F,
+            clip=clip_codes[0],
         )
         parity = {
             "fp_vs_ref": float((y_fp - y_fp_ref).abs().max()),
@@ -317,7 +328,7 @@ def main():
                             uc_list[i], p["aer"], p["aei"], p["ber"],
                             p["bei"], p["bbr"], p["bbi"], p["ccr"],
                             p["cci"], p["zh"], p["qmin"], p["qmax"],
-                            p["sy"], F,
+                            p["sy"], F, clip=clip_codes[i],
                         )
             return fn
 
