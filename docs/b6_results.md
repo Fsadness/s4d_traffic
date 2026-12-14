@@ -2,7 +2,7 @@
 
 时延为 test 子集（pixel 128、packet/compressed 256 样本）在 B=1/8/32 下的 3 次重复中位数，单位 ms/样本；统一 chunk=32。`full` 为同一 bucket-chunk 运行时跑满 L 的 no_early_exit 基线。精度/步数为 test 全量（FP/fake 旧标定，true B32 重标定）；固定截断另有 test 全量 noearly 验证。
 
-加速比 = full 时延 / 策略时延，>1 表示比 full 快。FP 的旧自适应标定（strategy_grid）与旧 FP trace 的 full acc 不完全一致（约 0.3–0.4pp），故 FP 的 `full acc` 与 `fixed full` 可能不同；详见正文。
+加速比 = full 时延 / 策略时延，>1 表示比 full 快。FP 的旧自适应标定（strategy_grid）与旧 FP trace 的 full acc 不完全一致（约 0.3–1.0pp），故 FP 的 `full acc` 与 `fixed full` 可能不同；详见正文。
 
 ## 1. 标定最优自适应策略 vs full
 
