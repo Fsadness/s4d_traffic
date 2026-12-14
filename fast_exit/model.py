@@ -108,21 +108,54 @@ class FastS4DExitModel(GraphStepper):
     # ------------------------------------------------------------------
     # core step
     # ------------------------------------------------------------------
-    def _step_core(self, apply_policy=True, x=None):
+    def _step_core(self, apply_policy=True, x=None, mask=True,
+                   logits_out=None, step_index=None):
         B = self.batch_size
         inp = self._x_buf if x is None else x
         u = F.linear(inp, self.encoder_w, self.encoder_b)  # (B,H)
-        active = ~self.policy.stopped                               # (B,)
+        if mask:
+            active = ~self.policy.stopped                           # (B,)
+            for state, layer in zip(self._states, self.layers):
+                u_in = u
+                z = (F.layer_norm(u_in, (self.d_model,), layer["ln_w"],
+                                  layer["ln_b"], eps=1e-5)
+                     if self.prenorm else u_in)
+                # 与 S4DRecurrentKernel.forward_step 保持相同的原地运算顺序，
+                # 以降低 1600 步累计的 float32 漂移。
+                new_state = state.clone()
+                new_state.mul_(layer["A_bar"]).addcmul_(layer["B_bar"], z.unsqueeze(-1))
+                state.copy_(torch.where(active.view(B, 1, 1), new_state, state))
+                y = 2.0 * (layer["C"] * state).sum(dim=-1).real  # (B,H)
+                y.addcmul_(layer["D"], z)
+                y = F.gelu(y)
+                y = F.linear(y, layer["W"], layer["b"])
+                y = F.glu(y, dim=-1)
+                u_new = y + u_in
+                if not self.prenorm:
+                    u_new = F.layer_norm(u_new, (self.d_model,),
+                                         layer["ln_w"], layer["ln_b"], eps=1e-5)
+                u = torch.where(active.view(B, 1), u_new, u_in)
+
+            pool_new = self._pool.clone()
+            pool_new.add_(u)
+            self._pool.copy_(torch.where(active.view(B, 1), pool_new, self._pool))
+            logits = F.linear(self._pool / self._step_t,
+                              self.decoder_w, self.decoder_b)
+
+            # 先冻结 final（退出时刻语义），再更新 policy
+            self._final.copy_(torch.where(self.policy.stopped.view(B, 1),
+                                          self._final, logits))
+            if apply_policy:
+                self.policy.step(logits, self._step_t.long())
+            return logits
+
+        # chunk 前向快速路径：无策略、无 active mask（chunk 末统一判退）
         for state, layer in zip(self._states, self.layers):
             u_in = u
             z = (F.layer_norm(u_in, (self.d_model,), layer["ln_w"],
                               layer["ln_b"], eps=1e-5)
                  if self.prenorm else u_in)
-            # 与 S4DRecurrentKernel.forward_step 保持相同的原地运算顺序，
-            # 以降低 1600 步累计的 float32 漂移。
-            new_state = state.clone()
-            new_state.mul_(layer["A_bar"]).addcmul_(layer["B_bar"], z.unsqueeze(-1))
-            state.copy_(torch.where(active.view(B, 1, 1), new_state, state))
+            state.mul_(layer["A_bar"]).addcmul_(layer["B_bar"], z.unsqueeze(-1))
             y = 2.0 * (layer["C"] * state).sum(dim=-1).real  # (B,H)
             y.addcmul_(layer["D"], z)
             y = F.gelu(y)
@@ -132,17 +165,13 @@ class FastS4DExitModel(GraphStepper):
             if not self.prenorm:
                 u_new = F.layer_norm(u_new, (self.d_model,),
                                      layer["ln_w"], layer["ln_b"], eps=1e-5)
-            u = torch.where(active.view(B, 1), u_new, u_in)
-
-        pool_new = self._pool.clone()
-        pool_new.add_(u)
-        self._pool.copy_(torch.where(active.view(B, 1), pool_new, self._pool))
+            u = u_new
+        self._pool.add_(u)
         logits = F.linear(self._pool / self._step_t, self.decoder_w, self.decoder_b)
-
-        # 先冻结 final（退出时刻语义），再更新 policy
-        self._final.copy_(torch.where(self.policy.stopped.view(B, 1),
-                                      self._final, logits))
+        if logits_out is not None and step_index is not None:
+            logits_out[:, step_index].copy_(logits)
         if apply_policy:
+            self._final.copy_(logits)
             self.policy.step(logits, self._step_t.long())
         return logits
 

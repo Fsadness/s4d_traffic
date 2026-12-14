@@ -1,14 +1,18 @@
 """FP fast 的 batch / bucket CUDA Graph 运行时。
 
-复用 `FastS4DExitModel`（折叠权重 + `_step_core`）与 `FastExitPolicy`：
+复用 `FastS4DExitModel`（折叠权重 + `_step_core`）：
 - 每个 batch bucket 是一个 `FastS4DExitModel(batch_size=B)`；
-- 每个 bucket 捕获一个 **chunk graph**（chunk_size 步，策略状态在 graph 内）；
-- chunk 边界做 active batch 压缩，并按最小可用 bucket 切换图。
+- chunk graph 捕获 `chunk_size` 步的 **无 mask / 无策略** 前向（`mask=False`），
+  同时把每步 logits 写入 `logits_buf`；
+- chunk 末在 GPU 上按 `conf-static` 向量化判退（与 quant B4 相同语义），
+  再对 active batch 压缩，并按最小可用 bucket 切换图。
 
-`buckets=(B,)` 即固定 batch（不做桶切换）；`buckets=(1,2,4,8,16,32)` 为
-active-batch 桶图。该实现与 quant B4 的 bucket graph 思路一致，只是把
-`_step_core` 换成 FP fast 的折叠递推。
+`buckets=(B,)` 即固定 batch；`buckets=(1,2,4,8,16,32)` 为 active-batch 桶图。
+chunk 路径支持 `conf-static`（非 stable）与 `none`；其他策略请使用
+`FastS4DExitModel` 的逐 step 路径。
 """
+
+import math
 
 import torch
 
@@ -39,6 +43,12 @@ class FastBucketExitModel:
         self._captured_L = None
         self.d_output = self.models[self.buckets[0]].d_output
         self.d_input = self.models[self.buckets[0]].d_input
+        fam = self.models[self.buckets[0]].policy.family
+        stable = getattr(self.models[self.buckets[0]].policy, "stable", False)
+        if fam not in ("none", "conf-static") or (fam == "conf-static" and stable):
+            raise NotImplementedError(
+                "FastBucketExitModel 的 chunk graph 目前支持 conf-static(非 stable) "
+                f"与 none；收到 family={fam!r}, stable={stable}")
 
     def _next_bucket(self, n):
         for b in self.buckets:
@@ -51,7 +61,16 @@ class FastBucketExitModel:
         m.policy.set_length(L)
         T = self.chunk_size
         x_chunk = torch.zeros(B, T, self.d_input, device=self.device)
-        rec = {"graph": None, "x_chunk": x_chunk, "error": None, "T": T}
+        logits_buf = torch.zeros(B, T, self.d_output, device=self.device)
+        rec = {"graph": None, "x_chunk": x_chunk, "logits": logits_buf,
+               "error": None, "T": T}
+
+        def _chunk_forward():
+            for j in range(T):
+                m._step_t.add_(1.0)
+                m._step_core(apply_policy=False, x=x_chunk[:, j], mask=False,
+                             logits_out=logits_buf, step_index=j)
+
         if self.backend == "cuda_graph":
             try:
                 m._reset_state()
@@ -62,18 +81,14 @@ class FastBucketExitModel:
                     for _ in range(2):
                         m._reset_state()
                         m._step_t.fill_(0.0)
-                        for j in range(T):
-                            m._step_t.add_(1.0)
-                            m._step_core(x=x_chunk[:, j])
+                        _chunk_forward()
                 torch.cuda.current_stream().wait_stream(side)
                 torch.cuda.synchronize()
                 m._reset_state()
                 m._step_t.fill_(0.0)
                 g = torch.cuda.CUDAGraph()
                 with torch.no_grad(), torch.cuda.graph(g):
-                    for j in range(T):
-                        m._step_t.add_(1.0)
-                        m._step_core(x=x_chunk[:, j])
+                    _chunk_forward()
                 rec["graph"] = g
                 g.replay()
                 torch.cuda.synchronize()
@@ -111,11 +126,19 @@ class FastBucketExitModel:
 
         bucket = self._next_bucket(B)
         m = self.models[bucket]
+        pol = m.policy
+        vec_conf = pol.family == "conf-static"
+        tau = float(getattr(pol, "tau", 0.0))
+        patience = int(getattr(pol, "patience", 1))
+        t_min = max(1, int(math.ceil(float(pol.rho_min) * L)))
+        t_max = max(t_min, int(math.ceil(float(pol.rho_max) * L)))
         m._reset_state()
         m._step_t.fill_(0.0)
+
         active = torch.arange(B, device=self.device)
         final = torch.zeros(B, self.d_output, device=self.device)
         stop = torch.full((B,), -1, dtype=torch.long, device=self.device)
+        count_vec = torch.zeros(B, dtype=torch.long, device=self.device)
         T = self.chunk_size
 
         for t0 in range(0, L, T):
@@ -123,7 +146,7 @@ class FastBucketExitModel:
             if Ba == 0:
                 break
             rec = self._recs[(bucket, L)]
-            x_chunk = rec["x_chunk"]
+            x_chunk, logits_buf = rec["x_chunk"], rec["logits"]
             x_chunk.zero_()
             T_real = min(T, L - t0)
             x_chunk[:Ba, :T_real].copy_(x[active, t0:t0 + T_real])
@@ -133,39 +156,67 @@ class FastBucketExitModel:
             else:
                 for j in range(T):
                     m._step_t.add_(1.0)
-                    m._step_core(x=x_chunk[:, j])
+                    m._step_core(apply_policy=False, x=x_chunk[:, j],
+                                 mask=False, logits_out=logits_buf,
+                                 step_index=j)
 
-            stopped = m.policy.stopped[:Ba]
-            if bool(stopped.any()):
-                gidx = active[stopped]
-                final[gidx] = m._final[:Ba][stopped]
-                stop[gidx] = m.policy.stop_step[:Ba][stopped]
-                keep = ~stopped
-                if not bool(keep.any()):
+            if vec_conf:
+                logits_t = logits_buf[:Ba, :T_real]
+                steps_t = torch.arange(t0 + 1, t0 + T_real + 1,
+                                       device=self.device)
+                probs = torch.softmax(logits_t.float(), dim=-1)
+                conf = probs.max(dim=-1).values
+                mature = (steps_t >= t_min).view(1, T_real)
+                hit = (conf >= tau) & mature
+                fail = (~hit).to(torch.int32)
+                idxs = torch.arange(1, T_real + 1,
+                                    device=self.device).view(1, T_real)
+                last_fail = torch.cummax(fail * idxs, dim=1).values
+                run = idxs - last_fail + torch.where(
+                    last_fail == 0, count_vec.view(-1, 1), 0)
+                soft = mature & (run >= patience)
+                hard = (steps_t >= t_max).view(1, T_real)
+                stop_c = soft | hard
+                any_stop = stop_c.any(dim=1)
+                j_stop = stop_c.to(torch.int64).argmax(dim=1)
+                rows = torch.arange(Ba, device=self.device)[any_stop]
+                if rows.numel() > 0:
+                    final[active[rows]] = logits_t[rows, j_stop[rows]]
+                    stop[active[rows]] = t0 + j_stop[rows]
+                if t0 + T_real >= L:
+                    rowsu = torch.arange(Ba, device=self.device)[~any_stop]
+                    if rowsu.numel() > 0:
+                        final[active[rowsu]] = logits_t[rowsu, T_real - 1]
+                        stop[active[rowsu]] = L - 1
+                count_vec = run[:, -1]
+                keep = ~any_stop
+                if not bool(keep.all()):
+                    new_active = active[keep]
+                    newBa = int(new_active.numel())
+                    if newBa == 0:
+                        active = active[:0]
+                        break
+                    keep_full = torch.zeros(bucket, dtype=torch.bool,
+                                            device=self.device)
+                    keep_full[:Ba] = keep
+                    m.compact_(keep_full, newBa)
+                    active = new_active
+                    count_vec = count_vec[keep]
+                    nb = self._next_bucket(newBa)
+                    if nb != bucket:
+                        tgt = self.models[nb]
+                        tgt.copy_state_from_(m, newBa)
+                        m = tgt
+                        bucket = nb
+                if t0 + T_real >= L:
+                    break
+            else:
+                # policy = none：只在最后一个 chunk 写 final
+                if t0 + T_real >= L:
+                    final[active] = logits_buf[:Ba, T_real - 1]
+                    stop[active] = L - 1
                     active = active[:0]
                     break
-                new_active = active[keep]
-                newBa = int(new_active.numel())
-                keep_full = torch.zeros(bucket, dtype=torch.bool,
-                                        device=self.device)
-                keep_full[:Ba] = keep
-                m.compact_(keep_full, newBa)
-                active = new_active
-                nb = self._next_bucket(newBa)
-                if nb != bucket:
-                    tgt = self.models[nb]
-                    tgt.copy_state_from_(m, newBa)
-                    m = tgt
-                    bucket = nb
-
-            if t0 + T_real >= L:
-                rem = active
-                if rem.numel() > 0:
-                    remBa = int(rem.numel())
-                    final[rem] = m._final[:remBa]
-                    stop[rem] = L - 1
-                    active = active[:0]
-                break
 
         stop = torch.where(stop < 0, torch.full_like(stop, L - 1), stop)
         steps = stop + 1
