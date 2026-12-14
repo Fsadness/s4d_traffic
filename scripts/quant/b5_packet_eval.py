@@ -313,7 +313,7 @@ def main():
         del fp_model, valid_fp, test_fp
         torch.cuda.empty_cache()
 
-    # PTQ / QAT fake + true
+    # PTQ / QAT quant-fake + quant-true
     for variant in variants:
         tag = {"ptq_w4a6": "PTQ-W4A6", "ptq_int8": "PTQ-INT8",
                "qat_w4a6": "QAT-W4A6"}[variant]

@@ -552,7 +552,7 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
   **1.170 ms/样本**，acc 98.719%；
 - Android B=32 全量 **1.358 ms/样本**，acc 83.527%；B=8 vs B=1 逐样本差 3.8e-6；
 - 早退在 B=1 有效（13.66 vs 25.81），B=8/32 收益很小；packet 上 FP 最优仍是
-  无早退全段 graph（FP conv B32 0.070 ms / recurrent 0.633 ms，原始 FP）。
+  无早退全段 graph（FP 全段 graph：conv B32 0.070 ms / recurrent 0.633 ms，原始 FP）。
 
 详见 [docs/fp_fast_bucket.md](docs/fp_fast_bucket.md)。
 

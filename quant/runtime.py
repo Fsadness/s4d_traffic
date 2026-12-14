@@ -95,7 +95,7 @@ class QuantExitModel:
 
     @torch.no_grad()
     def predict(self, x, mode="ragged", sync_every=8):
-        """返回 (logits, info)；logits 是退出时刻的 logits（与 FP 版一致）。"""
+    """返回 (logits, info)；logits 是退出时刻的 logits（与 FP-native 一致）。"""
         x = self._as_input(x)
         if mode == "ragged":
             return self.model.forward_stream_ragged(x, sync_every=sync_every)
