@@ -179,6 +179,8 @@ def main():
                     help="时延重复次数；取中位数（与之前实验一致）")
     ap.add_argument("--only", default="",
                     help="只跑包含该子串的 scenario-dataset-structure（调试）")
+    ap.add_argument("--pixel-only", action="store_true",
+                    help="只跑 quant pixel 特殊固定截断（不跑主矩阵）")
     ap.add_argument("--out", default="/root/tq_probe/b6_runtime.json")
     args = ap.parse_args()
     cal = json.load(open(args.calib, encoding="utf-8"))
@@ -254,6 +256,8 @@ def main():
         ("QAT-w4a6-fake", "quant", fake_cal["QAT-w4a6-fake"]),
         ("QAT-w4a6-true", "quant", true_cal["QAT-w4a6-true"]),
     ]
+    if args.pixel_only:
+        scenarios = []
 
     for sname, kind, sc_cal in scenarios:
         if kind == "fp":
@@ -422,7 +426,7 @@ def main():
                     row["noearly_accuracy_close"] = bool(
                         abs(full["acc"] - expected_acc) <= 0.5)
                 res["pixel_special"].append(row)
-                print(json.dumps({k: row[k] for k in
+                print(json.dumps({k: row.get(k) for k in
                                   ("scenario", "dataset", "T",
                                    "latency_ms_per_sample",
                                    "runtime_full_test",
