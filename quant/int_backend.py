@@ -171,7 +171,7 @@ class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
                          fixed_point_bits=fixed_point_bits)
         self.chunk_size = int(chunk_size)
 
-    def _chunk_forward(self, xa_chunk, states):
+    def _chunk_forward(self, xa_chunk, states, state_out=None):
         """xa_chunk: (Ba,T,d_input)；返回 feats (Ba,H,T) 并更新 states。"""
         bb = self.model.backbone
         x = bb.encoder(xa_chunk).transpose(-1, -2)   # (Ba,H,T)
@@ -185,20 +185,21 @@ class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
                 z = norm(z.transpose(-1, -2)).transpose(-1, -2)
             p = self.params[i]
             st = states[i]
+            so = None if state_out is None else state_out[i]
             if self.mode == "int8":
                 uc = layer.kernel.input_quantizer.codes(z).to(torch.int8)
                 y, st_out = int8_layer_opt_chunk(
                     uc, p["aer"], p["aei"], p["ber"], p["bei"],
                     p["bbr"], p["bbi"], p["ccr"], p["cci"],
                     p["zh"], p["qmin"], p["qmax"], p["sy"], self.F,
-                    clip=self.clip_codes[i], state_in=st,
+                    clip=self.clip_codes[i], state_in=st, state_out=so,
                 )
             else:
                 y, st_out = fp32_layer_chunk(
                     z, p["arf"], p["aif"], p["brf"], p["bif"],
                     p["crf"], p["cif"], fake=(self.mode == "fp32_fake"),
                     sx=p["sx"], zx=p["zx"], qmin=p["qmin"], qmax=p["qmax"],
-                    clip=self.clip, state_in=st,
+                    clip=self.clip, state_in=st, state_out=so,
                 )
             states[i] = st_out
             z = layer.forward_with_y(z, y)
@@ -249,14 +250,14 @@ class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
                     prev_stop = prev_stop | stop
                 else:
                     newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
-                if bool(newly.any()):
-                    final[active[newly]] = logits[newly]
-                    stop_step[active[newly]] = step
+                idx = active[newly]
+                final[idx] = logits[newly]
+                stop_step[idx] = step
                 if step == L - 1:
                     un = ~prev_stop
-                    if bool(un.any()):
-                        final[active[un]] = logits[un]
-                        stop_step[active[un]] = step
+                    idxu = active[un]
+                    final[idxu] = logits[un]
+                    stop_step[idxu] = step
             keep = ~prev_stop
             if not bool(keep.all()):
                 active = active[keep]
@@ -342,4 +343,182 @@ class CudaGraphBackend:
             "graph_error": self.graph_error,
             "batch_size": self.batch_size,
             "seq_len": self.seq_len,
+        }
+
+
+class ChunkGraphEarlyExit:
+    """B4：chunked early-exit 的 bucket CUDA Graph 版本。
+
+    每个 bucket 捕获一次 "chunk forward + pool/head/decoder logits_all" 图；
+    策略仍在 Python 逐 token 处理 logits_all（不逐 token 调 decoder）；
+    已退出样本在 chunk 边界压缩，并按 active 数选择最小可用 bucket（padding）。
+    """
+
+    def __init__(self, backend, buckets=(1, 2, 4, 8, 16, 32), warmup=2):
+        self.backend = backend
+        self.model = backend.model
+        self.chunk = int(backend.chunk_size)
+        self.buckets = sorted(int(b) for b in buckets)
+        self.device = next(self.model.parameters()).device
+        self.H = int(self.model.d_model)
+        self.NH = int(self.backend.kernels[0].N_half)
+        self.d_in = int(self.model.backbone.encoder.in_features)
+        self.d_out = int(self.model.d_output)
+        self.t0_buf = torch.zeros(1, dtype=torch.float32, device=self.device)
+        self.arange = torch.arange(1, self.chunk + 1, dtype=torch.float32,
+                                   device=self.device)
+        self.recs = {}
+        for B in self.buckets:
+            self.recs[B] = self._capture(B, warmup)
+
+    def _state_shape(self):
+        return (self.H, self.NH)
+
+    def _alloc(self, B):
+        dtype = torch.int16 if self.backend.mode == "int8" else torch.float32
+        x_buf = torch.zeros(B, self.chunk, self.d_in, device=self.device)
+        states = [(torch.zeros(B, self.H, self.NH, dtype=dtype, device=self.device),
+                   torch.zeros(B, self.H, self.NH, dtype=dtype, device=self.device))
+                  for _ in self.backend.kernels]
+        pool_buf = torch.zeros(B, self.H, device=self.device)
+        return x_buf, states, pool_buf
+
+    def _chunk_logits(self, x_buf, states, pool_buf):
+        feats, _ = self.backend._chunk_forward(x_buf, states, state_out=states)
+        pool_all = pool_buf.unsqueeze(-1) + feats.cumsum(dim=-1)
+        denom = (self.t0_buf + self.arange).view(1, 1, self.chunk)
+        pooled = pool_all / denom
+        if (self.model.cfg.quantize_activations
+                and self.model._active(self.model.q_head)):
+            pooled = self.model.q_head(pooled)
+        logits_all = self.model.decoder(pooled.transpose(-1, -2))
+        pool_buf.copy_(pool_all[..., -1])
+        return logits_all
+
+    def _capture(self, B, warmup):
+        rec = {"graph": None, "error": None, "out": None, "B": B}
+        try:
+            x_buf, states, pool_buf = self._alloc(B)
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.no_grad(), torch.cuda.stream(side):
+                for _ in range(int(warmup)):
+                    self._chunk_logits(x_buf, states, pool_buf)
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            for s in states:
+                s[0].zero_(); s[1].zero_()
+            pool_buf.zero_()
+            g = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(g):
+                out = self._chunk_logits(x_buf, states, pool_buf)
+            rec.update(graph=g, out=out, x_buf=x_buf, states=states,
+                       pool_buf=pool_buf)
+            g.replay()
+            torch.cuda.synchronize()
+            for s in states:
+                s[0].zero_(); s[1].zero_()
+            pool_buf.zero_()
+        except Exception as exc:  # pragma: no cover
+            rec["error"] = repr(exc)
+        return rec
+
+    @torch.no_grad()
+    def forward_early(self, x, family="none", params=None, chunk_size=None):
+        B, L, _ = x.shape
+        dev = x.device
+        chunk = int(chunk_size or self.chunk)
+        if chunk != self.chunk:
+            raise ValueError("ChunkGraphEarlyExit 的 chunk 必须与捕获时一致")
+        policy = None
+        if family not in (None, "none"):
+            policy = policy_from_params(family, params or {})
+            if hasattr(policy, "reset"):
+                policy.reset(B, L, dev)
+        active = torch.arange(B, device=dev)
+        dtype = torch.int16 if self.backend.mode == "int8" else torch.float32
+        states_act = [(torch.zeros(B, self.H, self.NH, dtype=dtype, device=dev),
+                       torch.zeros(B, self.H, self.NH, dtype=dtype, device=dev))
+                      for _ in self.backend.kernels]
+        pool_act = torch.zeros(B, self.H, device=dev)
+        final = torch.zeros(B, self.d_out, device=dev)
+        stop_step = torch.full((B,), -1, dtype=torch.long, device=dev)
+        prev_stop = torch.zeros(B, dtype=torch.bool, device=dev)
+
+        for t0 in range(0, L, chunk):
+            Ba = int(active.numel())
+            if Ba == 0:
+                break
+            T = min(chunk, L - t0)
+            bucket = next(b for b in self.buckets if b >= Ba)
+            rec = self.recs[bucket]
+            if rec["graph"] is None:
+                # fallback：一次性分配（非图）
+                x_buf, states, pool_buf = self._alloc(Ba)
+                x_buf[:, :T].copy_(x[active][:, t0:t0 + T])
+                for i in range(len(states)):
+                    states[i][0][:].copy_(states_act[i][0])
+                    states[i][1][:].copy_(states_act[i][1])
+                pool_buf.copy_(pool_act)
+                self.t0_buf.fill_(float(t0))
+                logits_all = self._chunk_logits(x_buf, states, pool_buf)
+                states_out = states
+                pool_out = pool_buf
+            else:
+                x_buf, states, pool_buf = rec["x_buf"], rec["states"], rec["pool_buf"]
+                x_buf.zero_()
+                x_buf[:Ba, :T].copy_(x[active][:, t0:t0 + T])
+                for i in range(len(states)):
+                    states[i][0].zero_(); states[i][1].zero_()
+                    states[i][0][:Ba].copy_(states_act[i][0])
+                    states[i][1][:Ba].copy_(states_act[i][1])
+                pool_buf.zero_()
+                pool_buf[:Ba].copy_(pool_act)
+                self.t0_buf.fill_(float(t0))
+                rec["graph"].replay()
+                logits_all = rec["out"][:Ba]
+                states_out = states
+                pool_out = pool_buf
+
+            for j in range(T):
+                step = t0 + j
+                logits = logits_all[:, j]
+                if policy is not None:
+                    stop, _ = policy.should_stop(
+                        logits, step, L, return_info=False)
+                    newly = stop & ~prev_stop
+                    prev_stop = prev_stop | stop
+                else:
+                    newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
+                idx = active[newly]
+                final[idx] = logits[newly]
+                stop_step[idx] = step
+                if step == L - 1:
+                    un = ~prev_stop
+                    idxu = active[un]
+                    final[idxu] = logits[un]
+                    stop_step[idxu] = step
+
+            for i in range(len(states_act)):
+                states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
+                states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
+            pool_act = pool_out[:Ba].clone()
+            keep = ~prev_stop
+            if not bool(keep.all()):
+                active = active[keep]
+                states_act = [(s[0][keep], s[1][keep]) for s in states_act]
+                pool_act = pool_act[keep]
+                prev_stop = prev_stop[keep]
+                if policy is not None and hasattr(policy, "select_active"):
+                    policy.select_active(keep)
+            if active.numel() == 0:
+                break
+        steps = stop_step + 1
+        computed = torch.clamp(((steps + chunk - 1) // chunk) * chunk, max=L)
+        return {
+            "final_logits": final,
+            "stop_step": stop_step,
+            "steps": steps,
+            "computed_steps": computed,
+            "graph_errors": {b: r["error"] for b, r in self.recs.items()},
         }

@@ -197,7 +197,7 @@ def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
 
 def fp32_layer_chunk(u, ar, ai, br, bi, cr, ci, fake=False,
                      sx=None, zx=None, qmin=None, qmax=None, clip=50.0,
-                     state_in=None, stream=None):
+                     state_in=None, state_out=None, stream=None):
     """一层 fp32 chunk 递推；返回 (y [B,H,T], state_out=(r,i) float [B,H,NH])。"""
     u = _f32(u)
     B, H, T = u.shape
@@ -213,8 +213,12 @@ def fp32_layer_chunk(u, ar, ai, br, bi, cr, ci, fake=False,
         zx_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(zx_t)
         qmn_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(qmn_t)
         qmx_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(qmx_t)
-    so_r = torch.zeros(B, H, NH, dtype=torch.float32, device=u.device)
-    so_i = torch.zeros_like(so_r)
+    if state_out is None:
+        so_r = torch.zeros(B, H, NH, dtype=torch.float32, device=u.device)
+        so_i = torch.zeros_like(so_r)
+    else:
+        so_r, so_i = state_out[0].contiguous().float(), state_out[1].contiguous().float()
+        keep += [so_r, so_i]
     keep += [so_r, so_i]
     if state_in is None:
         si_r = si_i = None
@@ -239,7 +243,7 @@ def fp32_layer_chunk(u, ar, ai, br, bi, cr, ci, fake=False,
 
 def int8_layer_opt_chunk(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
                          zh, qmin, qmax, sy, F, clip=None,
-                         state_in=None, stream=None):
+                         state_in=None, state_out=None, stream=None):
     """一层 int8 chunk 递推；state 为 centered int16 (r,i) [B,H,NH]。"""
     u_t = _i8(u_code)
     B, H, T = u_t.shape
@@ -255,8 +259,12 @@ def int8_layer_opt_chunk(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
     clip_t = torch.zeros(H, dtype=torch.int32, device=u_t.device) if clip is None else _i32(clip).reshape(-1)
     keep.append(clip_t)
     sy_t = _f32(sy).reshape(-1); keep.append(sy_t)
-    so_r = torch.zeros(B, H, NH, dtype=torch.int16, device=u_t.device)
-    so_i = torch.zeros_like(so_r)
+    if state_out is None:
+        so_r = torch.zeros(B, H, NH, dtype=torch.int16, device=u_t.device)
+        so_i = torch.zeros_like(so_r)
+    else:
+        so_r, so_i = state_out[0].contiguous().to(torch.int16), state_out[1].contiguous().to(torch.int16)
+        keep += [so_r, so_i]
     keep += [so_r, so_i]
     if state_in is None:
         p_si_r = p_si_i = ctypes.c_void_p(0)
