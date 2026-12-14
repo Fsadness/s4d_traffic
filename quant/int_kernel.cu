@@ -268,3 +268,185 @@ extern "C" int s4d_launch_int8_opt(
       zh, qmin, qmax, clip, sy, out, B, H, NH, L, F);
   return (int)cudaGetLastError();
 }
+
+// ===========================================================================
+// B3：chunked kernel（状态输入/输出；支持按 chunk 早退）
+// ===========================================================================
+template <int FAKE>
+__global__ void layer_fp_chunk_kernel(
+    const float* __restrict__ u,          // (B,H,T)
+    const float* __restrict__ ar, const float* __restrict__ ai,
+    const float* __restrict__ br, const float* __restrict__ bi,
+    const float* __restrict__ cr, const float* __restrict__ ci,
+    const float* __restrict__ sx,
+    const int* __restrict__ zx,
+    const int* __restrict__ qmin, const int* __restrict__ qmax,
+    float* __restrict__ out,              // (B,H,T)
+    const float* __restrict__ st_in_r, const float* __restrict__ st_in_i,
+    float* __restrict__ st_out_r, float* __restrict__ st_out_i,
+    int B, int H, int NH, int T, float clip) {
+  int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp >= B * H) return;
+  int b = warp / H;
+  int h = warp % H;
+  int n = lane;
+  bool valid = (n < NH);
+  int idx = h * NH + n;
+  float arf = 0.f, aif = 0.f, brf = 0.f, bif = 0.f, crf = 0.f, cif = 0.f;
+  if (valid) {
+    arf = ar[idx]; aif = ai[idx];
+    brf = br[idx]; bif = bi[idx];
+    crf = cr[idx]; cif = ci[idx];
+  }
+  float sxh = FAKE ? sx[h] : 1.f;
+  int zxh = FAKE ? zx[h] : 0;
+  int qmn = FAKE ? qmin[h] : 0;
+  int qmx = FAKE ? qmax[h] : 0;
+  float inv_sx = FAKE ? 1.f / sxh : 0.f;
+  const long sidx = (long)(b * H + h) * NH + n;
+  float xr = st_in_r ? st_in_r[sidx] : 0.f;
+  float xi = st_in_i ? st_in_i[sidx] : 0.f;
+  const long base = (long)(b * H + h) * T;
+  for (int t = 0; t < T; ++t) {
+    float uf = u[base + t];
+    float tr = arf * xr - aif * xi + brf * uf;
+    float ti = arf * xi + aif * xr + bif * uf;
+    tr = clipf(tr, clip);
+    ti = clipf(ti, clip);
+    if (FAKE) {
+      int qr = (int)rintf(tr * inv_sx) + zxh;
+      int qi = (int)rintf(ti * inv_sx) + zxh;
+      qr = max(qmn, min(qmx, qr));
+      qi = max(qmn, min(qmx, qi));
+      xr = (float)(qr - zxh) * sxh;
+      xi = (float)(qi - zxh) * sxh;
+    } else {
+      xr = tr;
+      xi = ti;
+    }
+    float yv = valid ? (crf * xr - cif * xi) : 0.f;
+    for (int off = 16; off > 0; off >>= 1)
+      yv += __shfl_down_sync(0xffffffffu, yv, off);
+    if (lane == 0) out[base + t] = 2.f * yv;
+  }
+  if (st_out_r && valid) {
+    st_out_r[sidx] = xr;
+    st_out_i[sidx] = xi;
+  }
+}
+
+__global__ void layer_int8_opt_chunk_kernel(
+    const int8_t* __restrict__ ucode,     // (B,H,T) raw codes
+    const int* __restrict__ aer, const int* __restrict__ aei,
+    const int* __restrict__ ber, const int* __restrict__ bei,
+    const int* __restrict__ bbr, const int* __restrict__ bbi,
+    const int* __restrict__ ccr, const int* __restrict__ cci,
+    const int* __restrict__ zh, const int* __restrict__ qmin,
+    const int* __restrict__ qmax, const int* __restrict__ clip,
+    const float* __restrict__ sy,
+    float* __restrict__ out,              // (B,H,T)
+    const short* __restrict__ st_in_r, const short* __restrict__ st_in_i,
+    short* __restrict__ st_out_r, short* __restrict__ st_out_i,
+    int B, int H, int NH, int T, int F) {
+  int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp >= B * H) return;
+  int b = warp / H;
+  int h = warp % H;
+  int n = lane;
+  bool valid = (n < NH);
+  int ar_e = 0, ai_e = 0, br_e = 0, bi_e = 0;
+  int bb_r = 0, bb_i = 0, c_r = 0, c_i = 0;
+  if (valid) {
+    int idx = h * NH + n;
+    ar_e = aer[idx]; ai_e = aei[idx];
+    br_e = ber[idx]; bi_e = bei[idx];
+    bb_r = bbr[idx]; bb_i = bbi[idx];
+    c_r = ccr[idx]; c_i = cci[idx];
+  }
+  const int zhh = zh[h];
+  const int qmn = qmin[h];
+  const int qmx = qmax[h];
+  const int clh = clip[h];
+  const int half = 1 << (F - 1);
+  const long sidx = (long)(b * H + h) * NH + n;
+  int hr = st_in_r ? (int)st_in_r[sidx] : 0;
+  int hi = st_in_i ? (int)st_in_i[sidx] : 0;
+  const long base = (long)(b * H + h) * T;
+  for (int t = 0; t < T; ++t) {
+    int uc = (int)ucode[base + t];
+    int numr = ar_e * hr - ai_e * hi + br_e * uc + bb_r;
+    int numi = ar_e * hi + ai_e * hr + bi_e * uc + bb_i;
+    if (clh > 0) {
+      numr = max(-clh, min(clh, numr));
+      numi = max(-clh, min(clh, numi));
+    }
+    int qr = (numr + half) >> F;
+    int qi = (numi + half) >> F;
+    qr = max(qmn, min(qmx, qr + zhh));
+    qi = max(qmn, min(qmx, qi + zhh));
+    hr = qr - zhh;
+    hi = qi - zhh;
+    int yv = valid ? (c_r * hr - c_i * hi) : 0;
+    for (int off = 16; off > 0; off >>= 1)
+      yv += __shfl_down_sync(0xffffffffu, yv, off);
+    if (lane == 0) out[base + t] = (float)yv * sy[h];
+  }
+  if (st_out_r && valid) {
+    st_out_r[sidx] = (short)hr;
+    st_out_i[sidx] = (short)hi;
+  }
+}
+
+extern "C" int s4d_launch_fp32_chunk(
+    int B, int H, int NH, int T, int fake,
+    const float* u,
+    const float* ar, const float* ai,
+    const float* br, const float* bi,
+    const float* cr, const float* ci,
+    const float* sx, const int* zx,
+    const int* qmin, const int* qmax,
+    float* out,
+    const float* st_in_r, const float* st_in_i,
+    float* st_out_r, float* st_out_i,
+    float clip, void* stream) {
+  if (NH > 32) return 1;
+  int warps = B * H;
+  int threads = 128;
+  int blocks = (warps * 32 + threads - 1) / threads;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  if (fake)
+    layer_fp_chunk_kernel<1><<<blocks, threads, 0, st>>>(
+        u, ar, ai, br, bi, cr, ci, sx, zx, qmin, qmax, out,
+        st_in_r, st_in_i, st_out_r, st_out_i, B, H, NH, T, clip);
+  else
+    layer_fp_chunk_kernel<0><<<blocks, threads, 0, st>>>(
+        u, ar, ai, br, bi, cr, ci, sx, zx, qmin, qmax, out,
+        st_in_r, st_in_i, st_out_r, st_out_i, B, H, NH, T, clip);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int s4d_launch_int8_opt_chunk(
+    int B, int H, int NH, int T, int F,
+    const int8_t* ucode,
+    const int* aer, const int* aei,
+    const int* ber, const int* bei,
+    const int* bbr, const int* bbi,
+    const int* ccr, const int* cci,
+    const int* zh, const int* qmin, const int* qmax,
+    const int* clip, const float* sy,
+    float* out,
+    const short* st_in_r, const short* st_in_i,
+    short* st_out_r, short* st_out_i,
+    void* stream) {
+  if (NH > 32) return 1;
+  int warps = B * H;
+  int threads = 128;
+  int blocks = (warps * 32 + threads - 1) / threads;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  layer_int8_opt_chunk_kernel<<<blocks, threads, 0, st>>>(
+      ucode, aer, aei, ber, bei, bbr, bbi, ccr, cci, zh, qmin, qmax,
+      clip, sy, out, st_in_r, st_in_i, st_out_r, st_out_i, B, H, NH, T, F);
+  return (int)cudaGetLastError();
+}

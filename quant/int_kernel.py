@@ -41,6 +41,17 @@ def _lib():
         P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
     ]
     lib.s4d_launch_int8_opt.restype = I
+    lib.s4d_launch_fp32_chunk.argtypes = [
+        I, I, I, I, I,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+        F, P,
+    ]
+    lib.s4d_launch_fp32_chunk.restype = I
+    lib.s4d_launch_int8_opt_chunk.argtypes = [
+        I, I, I, I, I,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+    ]
+    lib.s4d_launch_int8_opt_chunk.restype = I
     _LIB = lib
     return lib
 
@@ -182,3 +193,85 @@ def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
     if err:
         raise RuntimeError(f"cuda error {err}")
     return out
+
+
+def fp32_layer_chunk(u, ar, ai, br, bi, cr, ci, fake=False,
+                     sx=None, zx=None, qmin=None, qmax=None, clip=50.0,
+                     state_in=None, stream=None):
+    """一层 fp32 chunk 递推；返回 (y [B,H,T], state_out=(r,i) float [B,H,NH])。"""
+    u = _f32(u)
+    B, H, T = u.shape
+    NH = ar.shape[1]
+    out = torch.empty(B, H, T, dtype=torch.float32, device=u.device)
+    keep = [_f32(ar), _f32(ai), _f32(br), _f32(bi), _f32(cr), _f32(ci)]
+    if fake:
+        keep += [_f32(sx).reshape(-1), _i32(zx).reshape(-1),
+                 _i32(qmin).reshape(-1), _i32(qmax).reshape(-1)]
+        sx_t, zx_t, qmn_t, qmx_t = keep[-4:]
+    else:
+        sx_t = torch.ones(H, dtype=torch.float32, device=u.device); keep.append(sx_t)
+        zx_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(zx_t)
+        qmn_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(qmn_t)
+        qmx_t = torch.zeros(H, dtype=torch.int32, device=u.device); keep.append(qmx_t)
+    so_r = torch.zeros(B, H, NH, dtype=torch.float32, device=u.device)
+    so_i = torch.zeros_like(so_r)
+    keep += [so_r, so_i]
+    if state_in is None:
+        si_r = si_i = None
+        p_si_r = p_si_i = ctypes.c_void_p(0)
+    else:
+        si_r, si_i = state_in
+        si_r = si_r.contiguous().float(); si_i = si_i.contiguous().float()
+        keep += [si_r, si_i]
+        p_si_r, p_si_i = _ptr(si_r), _ptr(si_i)
+    err = _lib().s4d_launch_fp32_chunk(
+        B, H, NH, T, 1 if fake else 0, _ptr(u),
+        _ptr(keep[0]), _ptr(keep[1]), _ptr(keep[2]),
+        _ptr(keep[3]), _ptr(keep[4]), _ptr(keep[5]),
+        _ptr(sx_t), _ptr(zx_t), _ptr(qmn_t), _ptr(qmx_t),
+        _ptr(out), p_si_r, p_si_i, _ptr(so_r), _ptr(so_i),
+        float(clip), _stream(stream),
+    )
+    if err:
+        raise RuntimeError(f"cuda error {err}")
+    return out, (so_r, so_i)
+
+
+def int8_layer_opt_chunk(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
+                         zh, qmin, qmax, sy, F, clip=None,
+                         state_in=None, stream=None):
+    """一层 int8 chunk 递推；state 为 centered int16 (r,i) [B,H,NH]。"""
+    u_t = _i8(u_code)
+    B, H, T = u_t.shape
+    NH = aer.shape[1]
+    out = torch.empty(B, H, T, dtype=torch.float32, device=u_t.device)
+    keep = [u_t]
+
+    def p32(x):
+        t = _i32(x).reshape(-1); keep.append(t); return _ptr(t)
+
+    zh_t, qmn_t, qmx_t = _i32(zh).reshape(-1), _i32(qmin).reshape(-1), _i32(qmax).reshape(-1)
+    keep += [zh_t, qmn_t, qmx_t]
+    clip_t = torch.zeros(H, dtype=torch.int32, device=u_t.device) if clip is None else _i32(clip).reshape(-1)
+    keep.append(clip_t)
+    sy_t = _f32(sy).reshape(-1); keep.append(sy_t)
+    so_r = torch.zeros(B, H, NH, dtype=torch.int16, device=u_t.device)
+    so_i = torch.zeros_like(so_r)
+    keep += [so_r, so_i]
+    if state_in is None:
+        p_si_r = p_si_i = ctypes.c_void_p(0)
+    else:
+        si_r, si_i = state_in
+        si_r = si_r.contiguous().to(torch.int16); si_i = si_i.contiguous().to(torch.int16)
+        keep += [si_r, si_i]
+        p_si_r, p_si_i = _ptr(si_r), _ptr(si_i)
+    err = _lib().s4d_launch_int8_opt_chunk(
+        B, H, NH, T, int(F), _ptr(u_t),
+        p32(aer), p32(aei), p32(ber), p32(bei),
+        p32(bbr), p32(bbi), p32(ccr), p32(cci),
+        _ptr(zh_t), _ptr(qmn_t), _ptr(qmx_t), _ptr(clip_t), _ptr(sy_t),
+        _ptr(out), p_si_r, p_si_i, _ptr(so_r), _ptr(so_i), _stream(stream),
+    )
+    if err:
+        raise RuntimeError(f"cuda error {err}")
+    return out, (so_r, so_i)

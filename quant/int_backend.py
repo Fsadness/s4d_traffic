@@ -10,7 +10,10 @@ import math
 
 import torch
 
-from quant.int_kernel import fp32_layer, int8_layer_opt
+from early_exit.config import policy_from_params
+from quant.int_kernel import (
+    fp32_layer, fp32_layer_chunk, int8_layer_opt, int8_layer_opt_chunk,
+)
 
 
 def layer_params(kernel, F):
@@ -151,4 +154,191 @@ class CudaRecurrenceBackend:
             "fixed_point_bits": self.F,
             "clip": self.clip,
             "clip_active_heads": self.clip_active,
+        }
+
+
+class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
+    """B3：chunked kernel + 逐 token 策略的早退（active batch 压缩）。
+
+    每次 kernel 处理 chunk_size 个 token，状态通过 int16/float buffer 传递；
+    chunk 末对已退出样本做 active batch 压缩；停止步按 token 记录（计算按 chunk
+    取整，因此真实墙钟以 chunk 为单位）。
+    """
+
+    def __init__(self, model, mode="int8", clip=None, chunk_size=16,
+                 fixed_point_bits=None):
+        super().__init__(model, mode=mode, clip=clip,
+                         fixed_point_bits=fixed_point_bits)
+        self.chunk_size = int(chunk_size)
+
+    def _chunk_forward(self, xa_chunk, states):
+        """xa_chunk: (Ba,T,d_input)；返回 feats (Ba,H,T) 并更新 states。"""
+        bb = self.model.backbone
+        x = bb.encoder(xa_chunk).transpose(-1, -2)   # (Ba,H,T)
+        if self.model.cfg.quantize_activations and bb._active(bb.q_in):
+            x = bb.q_in(x)
+        for i, (layer, norm, dropout, q_block) in enumerate(zip(
+            bb.s4_layers, bb.norms, bb.dropouts, bb.q_blocks
+        )):
+            z = x
+            if bb.prenorm:
+                z = norm(z.transpose(-1, -2)).transpose(-1, -2)
+            p = self.params[i]
+            st = states[i]
+            if self.mode == "int8":
+                uc = layer.kernel.input_quantizer.codes(z).to(torch.int8)
+                y, st_out = int8_layer_opt_chunk(
+                    uc, p["aer"], p["aei"], p["ber"], p["bei"],
+                    p["bbr"], p["bbi"], p["ccr"], p["cci"],
+                    p["zh"], p["qmin"], p["qmax"], p["sy"], self.F,
+                    clip=self.clip_codes[i], state_in=st,
+                )
+            else:
+                y, st_out = fp32_layer_chunk(
+                    z, p["arf"], p["aif"], p["brf"], p["bif"],
+                    p["crf"], p["cif"], fake=(self.mode == "fp32_fake"),
+                    sx=p["sx"], zx=p["zx"], qmin=p["qmin"], qmax=p["qmax"],
+                    clip=self.clip, state_in=st,
+                )
+            states[i] = st_out
+            z = layer.forward_with_y(z, y)
+            x = z + x
+            if not bb.prenorm:
+                x = norm(x.transpose(-1, -2)).transpose(-1, -2)
+            if self.model.cfg.quantize_activations and bb._active(q_block):
+                x = q_block(x)
+        return x, states
+
+    @torch.no_grad()
+    def forward_early(self, x, family="none", params=None, chunk_size=None):
+        """返回 dict：final_logits / stop_step / steps / computed_steps。"""
+        B, L, _ = x.shape
+        dev = x.device
+        chunk = int(chunk_size or self.chunk_size)
+        policy = None
+        if family not in (None, "none"):
+            policy = policy_from_params(family, params or {})
+            if hasattr(policy, "reset"):
+                policy.reset(B, L, dev)
+        active = torch.arange(B, device=dev)
+        states = [None] * len(self.kernels)
+        final = torch.zeros(B, self.model.d_output, device=dev)
+        stop_step = torch.full((B,), -1, dtype=torch.long, device=dev)
+        pool = None
+        prev_stop = None
+
+        for t0 in range(0, L, chunk):
+            T = min(chunk, L - t0)
+            Ba = int(active.numel())
+            xa = x[active][:, t0:t0 + T]
+            feats, states = self._chunk_forward(xa, states)
+            if pool is None:
+                pool = torch.zeros(Ba, self.model.d_model, device=dev)
+                prev_stop = torch.zeros(Ba, dtype=torch.bool, device=dev)
+            for j in range(T):
+                step = t0 + j
+                pool = pool + feats[:, :, j]
+                num = pool / float(step + 1)
+                if self.model.cfg.quantize_activations and self.model._active(self.model.q_head):
+                    num = self.model.q_head(num)
+                logits = self.model.decoder(num)
+                if policy is not None:
+                    stop = policy.should_stop(logits, step, L, return_info=False)
+                    newly = stop & ~prev_stop
+                    prev_stop = prev_stop | stop
+                else:
+                    newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
+                if bool(newly.any()):
+                    final[active[newly]] = logits[newly]
+                    stop_step[active[newly]] = step
+                if step == L - 1:
+                    un = ~prev_stop
+                    if bool(un.any()):
+                        final[active[un]] = logits[un]
+                        stop_step[active[un]] = step
+            keep = ~prev_stop
+            if not bool(keep.all()):
+                active = active[keep]
+                states = [(s[0][keep], s[1][keep]) for s in states]
+                pool = pool[keep]
+                prev_stop = prev_stop[keep]
+                if policy is not None and hasattr(policy, "select_active"):
+                    policy.select_active(keep)
+            if active.numel() == 0:
+                break
+        steps = stop_step + 1
+        computed = torch.clamp(
+            ((steps + chunk - 1) // chunk) * chunk, max=L
+        )
+        return {
+            "final_logits": final,
+            "stop_step": stop_step,
+            "steps": steps,
+            "computed_steps": computed,
+        }
+
+
+class CudaGraphBackend:
+    """B3：B2 全模型 forward 的固定 (B,L) CUDA Graph 包装。"""
+
+    def __init__(self, backend, batch_size, seq_len, d_input, device=None,
+                 backend_kind="auto"):
+        self.backend = backend
+        self.device = torch.device(device or next(backend.model.parameters()).device)
+        self.batch_size = int(batch_size)
+        self.seq_len = int(seq_len)
+        self.d_input = int(d_input)
+        self.backend_kind = backend_kind
+        self.graph_error = None
+        self._graph = None
+        self._out = None
+        self._x_buf = torch.zeros(self.batch_size, self.seq_len, self.d_input,
+                                  device=self.device)
+        if backend_kind != "pytorch":
+            self._capture()
+
+    def _capture(self):
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.no_grad(), torch.cuda.stream(side):
+                for _ in range(3):
+                    self.backend.forward_logits(self._x_buf)
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(g):
+                out = self.backend.forward_logits(self._x_buf)
+            self._graph = g
+            self._out = out
+            self._graph.replay()
+            torch.cuda.synchronize()
+            self._x_buf.zero_()
+            self.backend_kind = "cuda_graph"
+        except Exception as exc:  # pragma: no cover
+            self.graph_error = repr(exc)
+            self._graph = None
+            self._out = None
+            self.backend_kind = "pytorch"
+
+    @torch.no_grad()
+    def predict(self, x):
+        x = torch.as_tensor(x, device=self.device, dtype=torch.float32)
+        if x.shape != (self.batch_size, self.seq_len, self.d_input):
+            raise ValueError(
+                f"graph bucket is {(self.batch_size, self.seq_len, self.d_input)}, "
+                f"got {tuple(x.shape)}"
+            )
+        if self._graph is not None:
+            self._x_buf.copy_(x)
+            self._graph.replay()
+            return self._out.clone()
+        return self.backend.forward_logits(x).clone()
+
+    def describe(self):
+        return {
+            "backend": self.backend_kind,
+            "graph_error": self.graph_error,
+            "batch_size": self.batch_size,
+            "seq_len": self.seq_len,
         }
