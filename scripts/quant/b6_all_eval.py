@@ -57,6 +57,8 @@ QAT_PIXEL = {
 QAT_OTHER = "quant_qat_paper-w4a6/quant_best.pth"
 PTQ_JSON = "quant_gelu/ptq_paper_w4a6.json"
 PTQ_LABEL = "paper_w4a6"
+PTQ_INT8_JSON = "quant_gelu/ptq_uniform.json"
+PTQ_INT8_LABEL = "uniform-A8"
 
 
 def _loader(cfg, split, data_dir, B, max_samples):
@@ -74,10 +76,13 @@ def _load_batches(cfg, split, data_dir, B, max_samples):
 
 def build_quant(ds, structure, kind, device, data_dir):
     exp = EXPS[(ds, structure)]
-    if kind == "PTQ":
+    if kind in ("PTQ", "PTQ-int8"):
         m, _, _ = build_quant_source_model(
-            exp, ptq_json=os.path.join(exp, PTQ_JSON),
-            ptq_label=PTQ_LABEL, data_dir=data_dir, device=device)
+            exp,
+            ptq_json=os.path.join(
+                exp, PTQ_JSON if kind == "PTQ" else PTQ_INT8_JSON),
+            ptq_label=(PTQ_LABEL if kind == "PTQ" else PTQ_INT8_LABEL),
+            data_dir=data_dir, device=device)
         m.streaming = False
     else:
         ckpt = QAT_PIXEL[ds] if structure == "pixel" else QAT_OTHER
