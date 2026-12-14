@@ -509,6 +509,18 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 
 详见 [docs/b4_bucket_graph.md](docs/b4_bucket_graph.md)。
 
+### Phase B5：packet 早退 ε=0.5（重新标定 + batch 1/8/32）
+
+- 预热门控前缀不分 chunk（gate=ceil(rho_min·L)-1），只对门控后做 chunk；
+- valid 上对 FP / fake / true 分别重搜 conf-static（ε=0.5）；
+  CIC：FP 98.82%，PTQ-INT8 97.80%，PTQ-W4A6 95.13→95.59（fake→true），
+  QAT-W4A6 94.26→94.46；早退 Δ：FP 0.10、PTQ-INT8 fake/true 0.26/0.67、
+  PTQ-W4A6 0.00/0.05、QAT 0.26/0.51pp；
+- batch 1/8/32 时延（CIC，ms/样本）：FP 188.5/44.7/13.4；
+  quant true B32 约 0.27—0.31 ms；Android 类似。
+
+详见 [docs/b5_packet_early_exit.md](docs/b5_packet_early_exit.md)。
+
 ---
 
 ## 量化（可选）
@@ -601,6 +613,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/b2_full_model.md    # Phase B2 整模型接入
 ├── docs/b3_graph_early_exit.md  # Phase B3 CUDA Graph + chunked early-exit
 ├── docs/b4_bucket_graph.md  # Phase B4 bucket CUDA Graph 早退
+├── docs/b5_packet_early_exit.md  # Phase B5 packet ε=0.5 早退与 batch 1/8/32
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
