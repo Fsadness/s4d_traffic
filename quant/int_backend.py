@@ -243,7 +243,8 @@ class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
                     num = self.model.q_head(num)
                 logits = self.model.decoder(num)
                 if policy is not None:
-                    stop = policy.should_stop(logits, step, L, return_info=False)
+                    stop, _ = policy.should_stop(
+                        logits, step, L, return_info=False)
                     newly = stop & ~prev_stop
                     prev_stop = prev_stop | stop
                 else:
