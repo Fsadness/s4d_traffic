@@ -576,10 +576,6 @@ class ChunkGraphEarlyExit:
                 if newBa == 0:
                     active = active[:0]
                     break
-                keep_full = torch.zeros(bucket, dtype=torch.bool, device=dev)
-                keep_full[:Ba] = keep
-                m = self.models[bucket]
-                m.compact_(keep_full, newBa)
                 active = new_active
                 states_act = [(s[0][keep], s[1][keep]) for s in states_act]
                 pool_act = pool_act[keep]
@@ -587,8 +583,6 @@ class ChunkGraphEarlyExit:
                 prev_next = prev_next[keep]
                 nb = next(b for b in self.buckets if b >= newBa)
                 if nb != bucket:
-                    tgt = self.models[nb]
-                    tgt.copy_state_from_(m, newBa)
                     bucket = nb
             state = {"count": count_next, "prev_pred": prev_next}
             if t0 + T >= L:
