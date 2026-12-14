@@ -211,6 +211,8 @@ def main():
     ap.add_argument("--repeats", type=int, default=20)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--fixed-point-bits", type=int, default=0,
+                    help="0=按 int32 安全上界自动选；>0 强制指定")
     args = ap.parse_args()
 
     device = args.device
@@ -223,7 +225,10 @@ def main():
 
     # 单层参数（先按 F=22 导出，再算安全 F）
     tmp = [layer_params(k, 22) for k in kernels]
-    F = min(safe_fixed_bits(k, p) for k, p in zip(kernels, tmp))
+    if args.fixed_point_bits:
+        F = int(args.fixed_point_bits)
+    else:
+        F = min(safe_fixed_bits(k, p) for k, p in zip(kernels, tmp))
     print(f"fixed-point F={F}", flush=True)
     params = [layer_params(k, F) for k in kernels]
 
