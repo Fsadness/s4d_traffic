@@ -11,6 +11,7 @@ import math
 import torch
 
 from early_exit.config import policy_from_params
+from policies.chunk_exit import gate_len_for, init_state, plan_chunk
 from quant.int_kernel import (
     fp32_layer, fp32_layer_chunk, int8_layer_opt, int8_layer_opt_chunk,
 )
@@ -183,7 +184,7 @@ class ChunkedRecurrenceBackend(CudaRecurrenceBackend):
     取整，因此真实墙钟以 chunk 为单位）。
     """
 
-    def __init__(self, model, mode="int8", clip=None, chunk_size=16,
+    def __init__(self, model, mode="int8", clip=None, chunk_size=32,
                  fixed_point_bits=None):
         super().__init__(model, mode=mode, clip=clip,
                          fixed_point_bits=fixed_point_bits)
@@ -456,20 +457,8 @@ class ChunkGraphEarlyExit:
         chunk = int(chunk_size or self.chunk)
         if chunk != self.chunk:
             raise ValueError("ChunkGraphEarlyExit 的 chunk 必须与捕获时一致")
-        policy = None
-        vec_conf = False
-        tau = patience = t_min = t_max = None
-        if family not in (None, "none"):
-            policy = policy_from_params(family, params or {})
-            if hasattr(policy, "reset"):
-                policy.reset(B, L, dev)
-            if (family == "conf-static"
-                    and not getattr(policy, "require_stable_pred", False)):
-                vec_conf = True
-                tau = float(policy.tau)
-                patience = int(policy.patience)
-                t_min = max(1, int(math.ceil(float(policy.rho_min) * L)))
-                t_max = max(t_min, int(math.ceil(float(policy.rho_max) * L)))
+        params = dict(params or {})
+        adaptive = family not in (None, "none")
         active = torch.arange(B, device=dev)
         dtype = torch.int16 if self.backend.mode == "int8" else torch.float32
         states_act = [(torch.zeros(B, self.H, self.NH, dtype=dtype, device=dev),
@@ -478,12 +467,12 @@ class ChunkGraphEarlyExit:
         pool_act = torch.zeros(B, self.H, device=dev)
         final = torch.zeros(B, self.d_out, device=dev)
         stop_step = torch.full((B,), -1, dtype=torch.long, device=dev)
-        prev_stop = torch.zeros(B, dtype=torch.bool, device=dev)
-        count_vec = torch.zeros(B, dtype=torch.long, device=dev)
+        state = init_state(B, dev)
 
         # 预热门控前（0 .. gate_len-1）不允许退出：整段一次处理，不分 chunk
         t_start = 0
-        if self.gate_len > 0:
+        gate = min(self.gate_len, L - 1) if adaptive else 0
+        if gate > 0:
             gl = min(self.gate_len, L)
             bucket = next(b for b in self.buckets if b >= B)
             rec = self.recs.get((bucket, gl))
@@ -491,7 +480,7 @@ class ChunkGraphEarlyExit:
                 x_buf, states, pool_buf = self._alloc(B, gl)
                 x_buf[:, :gl].copy_(x[:, :gl])
                 self.t0_buf.fill_(0.0)
-                self._chunk_logits(x_buf, states, pool_buf, gl)
+                logits_pre = self._chunk_logits(x_buf, states, pool_buf, gl)
                 states_out, pool_out = states, pool_buf
             else:
                 x_buf, states, pool_buf = rec["x_buf"], rec["states"], rec["pool_buf"]
@@ -502,11 +491,16 @@ class ChunkGraphEarlyExit:
                 pool_buf.zero_()
                 self.t0_buf.fill_(0.0)
                 rec["graph"].replay()
+                logits_pre = rec["out"][:B, :gl]
                 states_out, pool_out = states, pool_buf
             for i in range(len(states_act)):
                 states_act[i][0].copy_(states_out[i][0][:B])
                 states_act[i][1].copy_(states_out[i][1][:B])
             pool_act = pool_out[:B].clone()
+            if adaptive:
+                # 只更新 prev_pred/count；此时 t < t_min，正常不会停。
+                out = plan_chunk(logits_pre[:, :gl], 0, L, family, params, state)
+                state = {"count": out["count"], "prev_pred": out["prev_pred"]}
             t_start = gl
 
         for t0 in range(t_start, L, chunk):
@@ -544,84 +538,69 @@ class ChunkGraphEarlyExit:
                 states_out = states
                 pool_out = pool_buf
 
-            if vec_conf:
-                logits_t = logits_all[:, :T]
-                steps_t = torch.arange(t0 + 1, t0 + T + 1, device=dev)
-                probs = torch.softmax(logits_t, dim=-1)
-                conf = probs.max(dim=-1).values
-                mature = (steps_t >= t_min).view(1, T)
-                hit = (conf >= tau) & mature
-                fail = (~hit).to(torch.int32)
-                idxs = torch.arange(1, T + 1, device=dev).view(1, T)
-                last_fail = torch.cummax(fail * idxs, dim=1).values
-                run = idxs - last_fail + torch.where(
-                    last_fail == 0, count_vec.view(-1, 1), 0)
-                soft = mature & (run >= patience)
-                hard = (steps_t >= t_max).view(1, T)
-                stop = soft | hard
-                any_stop = stop.any(dim=1)
-                j_stop = stop.to(torch.int64).argmax(dim=1)
-                rows = torch.arange(Ba, device=dev)[any_stop]
-                if rows.numel() > 0:
-                    final[active[rows]] = logits_t[rows, j_stop[rows]]
-                    stop_step[active[rows]] = t0 + j_stop[rows]
-                if t0 + T == L:
-                    rowsu = torch.arange(Ba, device=dev)[~any_stop]
-                    if rowsu.numel() > 0:
-                        final[active[rowsu]] = logits_t[rowsu, T - 1]
-                        stop_step[active[rowsu]] = L - 1
-                keep = ~any_stop
-                count_vec = run[:, -1]
-                for i in range(len(states_act)):
-                    states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
-                    states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
-                if not bool(keep.all()):
-                    active = active[keep]
-                    states_act = [(s[0][keep], s[1][keep]) for s in states_act]
-                    pool_act = pool_out[:Ba][keep].clone()
-                    count_vec = count_vec[keep]
-                else:
-                    pool_act = pool_out[:Ba].clone()
-            else:
-                for j in range(T):
-                    step = t0 + j
-                    logits = logits_all[:, j]
-                    if policy is not None:
-                        stop, _ = policy.should_stop(
-                            logits, step, L, return_info=False)
-                        newly = stop & ~prev_stop
-                        prev_stop = prev_stop | stop
-                    else:
-                        newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
-                    idx = active[newly]
-                    final[idx] = logits[newly]
-                    stop_step[idx] = step
-                    if step == L - 1:
-                        un = ~prev_stop
-                        idxu = active[un]
-                        final[idxu] = logits[un]
-                        stop_step[idxu] = step
-
+            logits_t = logits_all[:, :T]
+            if not adaptive:
+                if t0 + T >= L:
+                    final[active] = logits_t[:, -1]
+                    stop_step[active] = L - 1
+                    active = active[:0]
+                    break
                 for i in range(len(states_act)):
                     states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
                     states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
                 pool_act = pool_out[:Ba].clone()
-                keep = ~prev_stop
-                if not bool(keep.all()):
-                    active = active[keep]
-                    states_act = [(s[0][keep], s[1][keep]) for s in states_act]
-                    pool_act = pool_act[keep]
-                    prev_stop = prev_stop[keep]
-                    if policy is not None and hasattr(policy, "select_active"):
-                        policy.select_active(keep)
+                continue
+
+            out = plan_chunk(logits_t, t0, L, family, params, state)
+            any_stop = out["any_stop"]
+            j_stop = out["j_stop"]
+            rows = torch.arange(Ba, device=dev)[any_stop]
+            if rows.numel() > 0:
+                final[active[rows]] = logits_t[rows, j_stop[rows]]
+                stop_step[active[rows]] = t0 + j_stop[rows]
+            if t0 + T >= L:
+                rowsu = torch.arange(Ba, device=dev)[~any_stop]
+                if rowsu.numel() > 0:
+                    final[active[rowsu]] = logits_t[rowsu, T - 1]
+                    stop_step[active[rowsu]] = L - 1
+            for i in range(len(states_act)):
+                states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
+                states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
+            pool_act = pool_out[:Ba].clone()
+            keep = ~any_stop
+            count_next = out["count"]
+            prev_next = out["prev_pred"]
+            if not bool(keep.all()):
+                new_active = active[keep]
+                newBa = int(new_active.numel())
+                if newBa == 0:
+                    active = active[:0]
+                    break
+                keep_full = torch.zeros(bucket, dtype=torch.bool, device=dev)
+                keep_full[:Ba] = keep
+                m = self.models[bucket]
+                m.compact_(keep_full, newBa)
+                active = new_active
+                states_act = [(s[0][keep], s[1][keep]) for s in states_act]
+                pool_act = pool_act[keep]
+                count_next = count_next[keep]
+                prev_next = prev_next[keep]
+                nb = next(b for b in self.buckets if b >= newBa)
+                if nb != bucket:
+                    tgt = self.models[nb]
+                    tgt.copy_state_from_(m, newBa)
+                    bucket = nb
+            state = {"count": count_next, "prev_pred": prev_next}
+            if t0 + T >= L:
+                break
             if active.numel() == 0:
                 break
         steps = stop_step + 1
-        if self.gate_len > 0:
-            after = torch.clamp(steps - self.gate_len, min=0)
-            comp = self.gate_len + ((after + chunk - 1) // chunk) * chunk
+        if gate > 0:
+            after = torch.clamp(steps - gate, min=0)
+            comp = gate + ((after + chunk - 1) // chunk) * chunk
             comp = torch.minimum(comp, torch.full_like(comp, L))
-            computed = torch.where(steps <= self.gate_len, steps, comp)
+            computed = torch.where(steps <= gate, steps, comp)
         else:
             computed = torch.clamp(((steps + chunk - 1) // chunk) * chunk, max=L)
         return {
