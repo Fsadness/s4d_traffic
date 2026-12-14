@@ -47,12 +47,14 @@ PRESETS = {
     "cic_packet": {
         "exp": "/root/autodl-tmp/experiments/packet/s4d_classification/20261029_035428",
         "ptq_json": "quant_gelu/ptq_paper_w4a6.json",
+        "ptq_int8_json": "quant_gelu/ptq_uniform.json",
         "ptq_label": "paper_w4a6",
         "qat": "quant_qat_paper-w4a6/quant_best.pth",
     },
     "and_packet": {
         "exp": "/root/autodl-tmp/experiments/android_packet/s4d_classification/20261029_054705",
         "ptq_json": "quant_gelu/ptq_paper_w4a6.json",
+        "ptq_int8_json": "quant_gelu/ptq_uniform.json",
         "ptq_label": "paper_w4a6",
         "qat": "quant_qat_paper-w4a6/quant_best.pth",
     },
@@ -72,6 +74,11 @@ def build_quant(exp, cfg, dataset, variant, true, device, data_dir):
         model, _, _ = build_quant_source_model(
             exp, ptq_json=os.path.join(exp, spec["ptq_json"]),
             ptq_label=spec["ptq_label"], data_dir=data_dir, device=device)
+        model.streaming = False
+    elif variant == "ptq_int8":
+        model, _, _ = build_quant_source_model(
+            exp, ptq_json=os.path.join(exp, spec["ptq_int8_json"]),
+            ptq_label="uniform-A8", data_dir=data_dir, device=device)
         model.streaming = False
     elif variant == "qat_w4a6":
         model = load_quant_checkpoint(
@@ -235,6 +242,7 @@ def main():
     ap.add_argument("--dataset", choices=list(PRESETS), default="cic_packet")
     ap.add_argument("--data-dir", default="/root/autodl-tmp/datasets/NetMamba")
     ap.add_argument("--variants", default="ptq_w4a6,qat_w4a6")
+    ap.add_argument("--skip-fp", action="store_true")
     ap.add_argument("--eps", type=float, default=0.5)
     ap.add_argument("--batch-sizes", default="1,8,32")
     ap.add_argument("--chunk-size", type=int, default=64)
@@ -297,16 +305,18 @@ def main():
         return row
 
     # FP（无量化全精度）
-    fp_model, _ = build_fp(exp, device)
-    valid_fp = collect_traces(fp_model, trace_loader("valid"), device)
-    test_fp = collect_traces(fp_model, trace_loader("test"), device)
-    add_model("FP", fp_model, "fp", "fp", valid_fp, test_fp)
-    del fp_model, valid_fp, test_fp
-    torch.cuda.empty_cache()
+    if not args.skip_fp:
+        fp_model, _ = build_fp(exp, device)
+        valid_fp = collect_traces(fp_model, trace_loader("valid"), device)
+        test_fp = collect_traces(fp_model, trace_loader("test"), device)
+        add_model("FP", fp_model, "fp", "fp", valid_fp, test_fp)
+        del fp_model, valid_fp, test_fp
+        torch.cuda.empty_cache()
 
     # PTQ / QAT fake + true
     for variant in variants:
-        tag = "PTQ-W4A6" if variant == "ptq_w4a6" else "QAT-W4A6"
+        tag = {"ptq_w4a6": "PTQ-W4A6", "ptq_int8": "PTQ-INT8",
+               "qat_w4a6": "QAT-W4A6"}[variant]
         for true in (False, True):
             name = f"{tag}-{'true' if true else 'fake'}"
             model, _ = build_quant(exp, cfg, args.dataset, variant, true,
