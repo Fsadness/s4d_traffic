@@ -1,9 +1,13 @@
-# Batch=1 Fast Early-Exit 模型（折叠 + CUDA Graph）
+# Batch=1 FP-fast Early-Exit 模型（折叠 + CUDA Graph）
 
 本文说明 `fast_exit/`：把任意训练好的 S4D 分类 checkpoint（**有/无 early-exit**）
 转换成一个**单文件 batch=1 模型**，保留早退接口，并测出它与 conv 全段的真实延迟差。
 
-> 权重不变；fast 模型只是把 batch=1 递推的常量折叠、状态固定、策略放到 GPU 上，
+> 命名：本文的 batch=1 fast 是 **FP-fast** 的 batch=1 版本（B6 已扩展到
+> batch/bucket chunk graph）；原始 FP 的 ragged 路径为 FP-native；量化路径为
+> quant-fake / quant-true（见 README 命名约定）。
+>
+> 权重不变；FP-fast 模型只是把 batch=1 递推的常量折叠、状态固定、策略放到 GPU 上，
 > 并用 CUDA Graph 消除 Python/launch 开销。
 
 ---
@@ -118,7 +122,7 @@ final_logits, {
 `parity` 同时比较：
 
 - 原始 `Model(streaming=True, kernel_type="recurrent", policy)`；
-- fast 模型（同一 policy）。
+- FP-fast 模型（同一 policy）。
 
 检查：
 
@@ -152,20 +156,20 @@ final_logits, {
 
 RTX 3080，ε=0.5，同一 checkpoint：
 
-| 结构 | L | mean steps | conv 全段 | eager recurrent | fast（CUDA Graph） | fast vs eager | fast vs conv |
+| 结构 | L | mean steps | conv 全段 | eager recurrent | FP-fast（CUDA Graph） | FP-fast vs eager | FP-fast vs conv |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | CICIoT pixel | 1600 | 960 | 3.25 ms | 1254 ms | **132 ms** | **9.47×** | 0.025×（慢 40.7×） |
 | CICIoT packet | 320 | 122 | 3.37 ms | 164 ms | **17.6 ms** | **9.29×** | 0.191×（慢 5.2×） |
 
 GTX 1650 参考（pixel，L=1600，960 步）：
 
-| conv | eager | fast | fast vs eager | fast vs conv |
+| conv | eager | FP-fast | FP-fast vs eager | FP-fast vs conv |
 |---:|---:|---:|---:|---:|
 | 8.60 ms | 1608 ms | 184.5 ms | 8.7× | 0.047×（慢 21×） |
 
 关键量：
 
-- fast 每步约 **0.138–0.144 ms**（含策略与 graph replay）；
+- FP-fast 每步约 **0.138–0.144 ms**（含策略与 graph replay）；
 - eager recurrent 每步约 0.86–1.3 ms；
 - `break_even_steps` 约 **3.5–3.9 步**；
 - pixel 要追上 conv 需要 ~3 µs/step，当前 0.14 ms，差 ~40×；
@@ -185,7 +189,7 @@ fast_exit/
 ├── policy.py     # FastExitPolicy：GPU 侧阈值/count/stopped/stop_step
 ├── convert.py    # checkpoint/bundle -> 单文件 fast.pth
 ├── parity.py     # 随机/数据集逐 step 等价性
-└── bench.py      # conv / eager / fast 延迟
+└── bench.py      # conv / eager / FP-fast 延迟
 
 scripts/fast_exit.py  # convert / parity / bench
 tests/test_fast_exit.py

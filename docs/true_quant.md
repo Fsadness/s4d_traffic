@@ -1,7 +1,10 @@
-# INT8 True-Quant（Phase A：推理参考实现）
+# quant-true（Phase A：推理参考实现）
 
-> 范围：**只改推理**。PTQ 校准、QAT 训练、fake-quant 路径均保持不变；
-> true quant 在推理/早退评估/CUDA Graph 测试时由已校准 fake 模型转换而来。
+> 命名：`quant-fake` = fake-quant 路径；`quant-true` = 本文的 INT8 true-quant；
+> `quant-fp32-state` = 量化权重 + FP32 状态；原始 FP 路径为 FP-native / FP-fast。
+>
+> 范围：**只改推理**。PTQ 校准、QAT 训练、quant-fake 路径均保持不变；
+> quant-true 在推理/早退评估/CUDA Graph 测试时由已校准 quant-fake 模型转换而来。
 > Phase A 是 **PyTorch 整数参考实现**（正确性/精度优先），不是性能 kernel；
 > CUDA 融合 int8 kernel 属于 Phase B（本轮未做）。
 
@@ -9,8 +12,8 @@
 
 ```python
 from quant.true_quant import to_true_quant
-model = load_quant_checkpoint("quant_best.pth")   # fake 模型
-to_true_quant(model)                              # 切到 true-quant 推理
+model = load_quant_checkpoint("quant_best.pth")   # quant-fake 模型
+to_true_quant(model)                              # 切到 quant-true 推理
 ```
 
 ```bash
@@ -54,12 +57,12 @@ y_t = (Σ (c̃_r h'_r - c̃_i h'_i)) · (2 s_c s_h)   # 每 head 一次 dequant
 - `M_A = s_a·2^F`，`M_B = s_b s_u/s_h·2^F`，`F=28`（参考实现的高精度定点；
   硬件实现可用 Q15/Q31，需重新评估精度/溢出）；
 - clip(±c) 并入整数 clamp/饱和；零状态 = `z_h`；
-- D / qGELU / 激活量化 / Conv1x1 / GLU / LN / decoder **仍走原 fake/fp32 路径**
+- D / qGELU / 激活量化 / Conv1x1 / GLU / LN / decoder **仍走 quant-fake/FP32 路径**
   （Phase A 只替换递推核，故称“递推层 true quant”）。
 
-## 3. 精度：fake → true（test 全量）
+## 3. 精度：quant-fake → quant-true（test 全量）
 
-| 数据集 | 结构 | 量化 | n | fake acc | true acc | Δpp | 预测一致率 |
+| 数据集 | 结构 | 量化 | n | quant-fake acc | quant-true acc | Δpp | 预测一致率 |
 |---|---|---|---:|---:|---:|---:|---:|
 | CICIoT2022 | packet | PTQ-INT8 | 1951 | 97.796 | 97.9498 | +0.154 | 98.51% |
 | CICIoT2022 | packet | PTQ-W4A6 | 1951 | 95.1307 | 95.2845 | +0.154 | 97.33% |
@@ -79,7 +82,7 @@ y_t = (Σ (c̃_r h'_r - c̃_i h'_i)) · (2 s_c s_h)   # 每 head 一次 dequant
 
 ### 3.1 GELU / qGELU 支持
 
-| 模型/激活 | fake acc | true acc | Δpp |
+| 模型/激活 | quant-fake acc | quant-true acc | Δpp |
 |---|---:|---:|---:|
 | CIC packet PTQ-INT8 / GELU | 97.796 | 97.9498 | +0.154 |
 | CIC packet PTQ-W4A6 / GELU | 95.1307 | 95.2845 | +0.154 |
@@ -89,22 +92,22 @@ y_t = (Σ (c̃_r h'_r - c̃_i h'_i)) · (2 s_c s_h)   # 每 head 一次 dequant
 两种激活均可跑通；绝对值差异来自“用 qGELU 校准的模型强行切 GELU”的校准错配，
 不代表 true 路径问题（true 本身不改激活）。
 
-## 4. 早退评估（fake vs true，CIC packet QAT，n=256）
+## 4. 早退评估（quant-fake vs quant-true，CIC packet QAT，n=256）
 
 policy: conf-static(tau=0.999, patience=2, rho=[0.2,1.0])
 
 | 口径 | full_acc | exit_acc | Δacc | mean steps | work | latency |
 |---|---:|---:|---:|---:|---:|---:|
-| fake | 93.75 | 92.97 | +0.78 | 167.3 | 52.29% | 67.6 ms/样本 |
-| true（Phase A 参考） | 93.75 | 92.97 | +0.78 | 168.5 | 52.65% | 78.3 ms/样本 |
+| quant-fake | 93.75 | 92.97 | +0.78 | 167.3 | 52.29% | 67.6 ms/样本 |
+| quant-true（Phase A 参考） | 93.75 | 92.97 | +0.78 | 168.5 | 52.65% | 78.3 ms/样本 |
 
-早退语义/精度一致；true 路径 Python 整数参考比 fake 慢约 16%（Phase B 才做性能）。
+早退语义/精度一致；quant-true 路径 Python 整数参考比 quant-fake 慢约 16%（Phase B 才做性能）。
 
-## 5. CUDA Graph 单步时延（FP recurrent vs INT8 true recurrent）
+## 5. CUDA Graph 单步时延（FP recurrent graph vs quant-true recurrent）
 
 CIC packet，L=320，valid，no early exit，batch CUDA Graph：
 
-| B | FP graph ms/样本 | FP per-step | true graph ms/样本 | true per-step | **true/FP 单步比** |
+| B | FP graph ms/样本 | FP per-step | quant-true graph ms/样本 | quant-true per-step | **quant-true/FP 单步比** |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 14.065 | 43.95 µs | 66.417 | 207.55 µs | **4.72×** |
 | 8 | 1.909 | 5.96 µs | 10.115 | 31.61 µs | **5.30×** |
@@ -116,8 +119,8 @@ CIC packet，L=320，valid，no early exit，batch CUDA Graph：
 
 ## 6. 限制
 
-- Phase A 只替换 **SSM 递推核**；D/激活/Conv1x1/GLU/LN/decoder 仍 fake/fp32；
+- Phase A 只替换 **SSM 递推核**；D/激活/Conv1x1/GLU/LN/decoder 仍 quant-fake/FP32；
 - 定点乘子用 Q28 参考精度；真实硬件可用 Q15/Q31，需重新做精度/溢出评估；
-- true 路径只用于推理（`train()` 会显式拒绝）；
-- PTQ/QAT 训练与 fake 路径默认行为不变；所有旧测试/回归通过；
+- quant-true 路径只用于推理（`train()` 会显式拒绝）；
+- PTQ/QAT 训练与 quant-fake 路径默认行为不变；所有旧测试/回归通过；
 - 性能数据仅作“Phase A 参考实现”对照，不能当作 int8 加速结论。

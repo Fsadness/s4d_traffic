@@ -3,9 +3,13 @@
 `fast_exit/batch_graph.py` 为**不需要提前退出**的全序列前向提供固定 `(B, L)`
 CUDA Graph：把一次 `model(x)` 捕获后反复 replay。支持：
 
-- FP `kernel_type="conv"`（部署最快的全段前向）；
-- FP `kernel_type="recurrent"`（逐步递推整段）；
-- fake-quant QAT / PTQ 的整段前向（`QuantS4DClassification(streaming=False)`）。
+- FP（原始 FP）`kernel_type="conv"`（部署最快的全段前向）；
+- FP（原始 FP）`kernel_type="recurrent"`（逐步递推整段）；
+- quant-fake（QAT / PTQ）的整段前向（`QuantS4DClassification(streaming=False)`）。
+
+> 命名：本表的 FP conv / FP recurrent 是**原始 FP 全段 batch graph**（无早退），
+> 不是 FP-native（ragged）也不是 FP-fast（折叠 chunk/bucket graph）；quant-fake
+> 即量化模型的 fake-quant 路径。
 
 不涉及策略/状态/早退；batch 桶必须与捕获时一致（`B=8/32` 分别捕获）。
 capture 失败自动 fallback 到 eager，并将原因写入 `graph_error`。
@@ -43,38 +47,38 @@ logits = bg.predict(x)      # x: (32,320,5)，全段前向、无早退
 
 | 模型 | B | eager ms/样本 | graph ms/样本 | graph 加速 | eager 吞吐 | graph 吞吐 |
 |---|---:|---:|---:|---:|---:|---:|
-| FP conv | 1 | 2.955 | 0.515 | 5.74× | 338/s | 1943/s |
-| FP conv | 8 | 0.348 | 0.107 | 3.26× | 2873/s | 9353/s |
-| FP conv | 32 | 0.083 | **0.070** | 1.19× | 12098/s | **14355/s** |
-| FP recurrent | 1 | 103.222 | 12.472 | 8.28× | 10/s | 80/s |
-| FP recurrent | 8 | 12.979 | 1.930 | 6.73× | 77/s | 518/s |
-| FP recurrent | 32 | 3.135 | **0.633** | 4.96× | 319/s | **1581/s** |
-| QAT fake quant | 1 | 539.942 | 46.457 | 11.62× | 1.9/s | 21.5/s |
-| QAT fake quant | 8 | 62.520 | 6.535 | 9.57× | 16.0/s | 153/s |
-| QAT fake quant | 32 | 15.605 | **2.296** | 6.80× | 64.1/s | **436/s** |
-| PTQ fake quant | 1 | 511.511 | 46.536 | 10.99× | 2.0/s | 21.5/s |
-| PTQ fake quant | 8 | 61.668 | 6.539 | 9.43× | 16.2/s | 153/s |
-| PTQ fake quant | 32 | 15.512 | **2.294** | 6.76× | 64.5/s | **436/s** |
+| FP conv（原始 FP） | 1 | 2.955 | 0.515 | 5.74× | 338/s | 1943/s |
+| FP conv（原始 FP） | 8 | 0.348 | 0.107 | 3.26× | 2873/s | 9353/s |
+| FP conv（原始 FP） | 32 | 0.083 | **0.070** | 1.19× | 12098/s | **14355/s** |
+| FP recurrent（原始 FP） | 1 | 103.222 | 12.472 | 8.28× | 10/s | 80/s |
+| FP recurrent（原始 FP） | 8 | 12.979 | 1.930 | 6.73× | 77/s | 518/s |
+| FP recurrent（原始 FP） | 32 | 3.135 | **0.633** | 4.96× | 319/s | **1581/s** |
+| quant-fake（QAT） | 1 | 539.942 | 46.457 | 11.62× | 1.9/s | 21.5/s |
+| quant-fake（QAT） | 8 | 62.520 | 6.535 | 9.57× | 16.0/s | 153/s |
+| quant-fake（QAT） | 32 | 15.605 | **2.296** | 6.80× | 64.1/s | **436/s** |
+| quant-fake（PTQ） | 1 | 511.511 | 46.536 | 10.99× | 2.0/s | 21.5/s |
+| quant-fake（PTQ） | 8 | 61.668 | 6.539 | 9.43× | 16.2/s | 153/s |
+| quant-fake（PTQ） | 32 | 15.512 | **2.294** | 6.76× | 64.5/s | **436/s** |
 
 ### 2.2 Pixel（L=1600，d_input=1）
 
 | 模型 | B | eager ms/样本 | graph ms/样本 | graph 加速 | eager 吞吐 | graph 吞吐 |
 |---|---:|---:|---:|---:|---:|---:|
-| FP conv | 8 | 0.562 | 0.538 | 1.04× | 1780/s | 1858/s |
-| FP conv | 32 | 0.360 | 0.355 | 1.01× | 2778/s | 2818/s |
-| FP recurrent | 8 | 63.399 | 9.529 | 6.65× | 15.8/s | 105/s |
-| FP recurrent | 32 | 16.794 | **3.125** | 5.37× | 59.5/s | 320/s |
-| QAT fake quant | 8 | 300.414 | 33.127 | 9.07× | 3.3/s | 30.2/s |
-| QAT fake quant | 32 | 75.845 | **11.470** | 6.61× | 13.2/s | 87.2/s |
+| FP conv（原始 FP） | 8 | 0.562 | 0.538 | 1.04× | 1780/s | 1858/s |
+| FP conv（原始 FP） | 32 | 0.360 | 0.355 | 1.01× | 2778/s | 2818/s |
+| FP recurrent（原始 FP） | 8 | 63.399 | 9.529 | 6.65× | 15.8/s | 105/s |
+| FP recurrent（原始 FP） | 32 | 16.794 | **3.125** | 5.37× | 59.5/s | 320/s |
+| quant-fake（QAT） | 8 | 300.414 | 33.127 | 9.07× | 3.3/s | 30.2/s |
+| quant-fake（QAT） | 32 | 75.845 | **11.470** | 6.61× | 13.2/s | 87.2/s |
 
 ## 3. 解读
 
-1. **graph 对 launch 受限的路径收益最大**：B=1 FP recurrent 8.3×、quant 11.6×；
+1. **graph 对 launch 受限的路径收益最大**：B=1 FP recurrent 8.3×、quant-fake 11.6×；
    batch 越大，eager 本身的 GPU 利用率越高，graph 的“相对加速”反而下降
    （纯 launch 优化被摊薄），但**绝对吞吐仍在 B=32 最高**。
 2. **FP conv 已经接近“必要计算”**：packet B=32 只有 1.19×，pixel B≥8 约 1.0×；
-   对 conv 前向继续做 graph 收益有限，应把优化预算放在 recurrent/fake-quant 上。
-3. **fake-quant 整段前向**：B=32 时 packet 2.30 ms/样本、pixel 11.47 ms/样本；
+对 conv 前向继续做 graph 收益有限，应把优化预算放在 recurrent/quant-fake 上。
+3. **quant-fake 整段前向**：B=32 时 packet 2.30 ms/样本、pixel 11.47 ms/样本；
    相对 B=1 的 46.5 / 300 ms 是 ~20× / 26× 的每样本提升（吞吐视角）。
 4. **这是 no-early-exit 基线**：它回答的是“整段前向 + batch + graph 能到多少”，
    不包含 early exit 的样本节省；下一步 bucket graphs 的目标是在此基础上让

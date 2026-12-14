@@ -93,7 +93,8 @@ def main():
     ap.add_argument("--fp-ckpt", default=None)
     ap.add_argument("--data-dir", default="/root/autodl-tmp/datasets/NetMamba")
     ap.add_argument("--split", choices=["valid", "test"], default="test")
-    ap.add_argument("--modes", default="fp32_fake,int8")
+    ap.add_argument("--modes", default="fp32_fake,int8",
+                    help="内部 mode：fp32_fake=quant-fake，int8=quant-true")
     ap.add_argument("--chunk-size", type=int, default=32)
     ap.add_argument("--early-batch-size", type=int, default=32)
     ap.add_argument("--buckets", default="1,2,4,8,16,32")

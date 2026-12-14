@@ -1,10 +1,13 @@
-# Quant Batch=1 Fast Early-Exit 模型（fake-quant + CUDA Graph）
+# Quant Batch=1 Fast Early-Exit 模型（quant-fake + CUDA Graph）
 
-本文说明 `fast_exit/` 的 fake-quant 扩展：把 **PTQ / QAT 的量化分类模型**转换成
-**batch=1 单文件 fast 模型**，保留与 FP 版相同的 `early-exit / no-early-exit` 接口，
+> 命名：`quant-fake` = fake-quant 路径；`FP-fast` = 原始 FP 的折叠 batch=1 fast
+> （`docs/fast_exit.md`；B6 已扩展到 batch/bucket）；原始 FP 的 ragged 路径为 FP-native。
+
+本文说明 `fast_exit/` 的 quant-fake 扩展：把 **PTQ / QAT 的量化分类模型**转换成
+**batch=1 单文件 fast 模型**，保留与 FP-fast 版相同的 `early-exit / no-early-exit` 接口，
 并用 CUDA Graph 消除每步 Python/launch 开销。
 
-> 与 FP 版（`docs/fast_exit.md`）共用同一套 graph/策略/CLI 约定；区别是量化版
+> 与 FP-fast 版（`docs/fast_exit.md`）共用同一套 graph/策略/CLI 约定；区别是量化版
 > **不折叠成扁平参数**，而是直接复用 `QuantS4DClassification` 的量化模块与量化器，
 > 只把状态/池化/final 换成固定 buffer，保证数值与普通 streaming 路径一致。
 
@@ -19,7 +22,7 @@ python scripts/quant/quant_fast_exit.py convert \
     --out exports/fast/qat_packet_noexit.pth --no-early-exit \
     --backend cuda_graph --device cuda
 
-# QAT：early exit（policy 与 FP 版同格式）
+# QAT：early exit（policy 与 FP-fast 版同格式）
 python scripts/quant/quant_fast_exit.py convert \
     --source <exp> --quant-ckpt <quant_best.pth> \
     --early-exit --policy-family conf-static \
@@ -59,7 +62,7 @@ print(info["stop_step"], info["steps"], info["backend"])
 
 ---
 
-## 2. 单文件 payload（与 FP 版字段统一）
+## 2. 单文件 payload（与 FP-fast 版字段统一）
 
 ```text
 fast_quant.pth
@@ -75,7 +78,7 @@ fast_quant.pth
 └── parity: {...}                      # convert --verify 时写入
 ```
 
-与 FP 版一致：`config` 键、`exit_policy` 格式、`backend` 选择（auto/pytorch/cuda_graph）
+与 FP-fast 版一致：`config` 键、`exit_policy` 格式、`backend` 选择（auto/pytorch/cuda_graph）
 完全相同；量化信息放在独立的 `quant` 子字段，加载时不需要外部 checkpoint 路径。
 
 ---
@@ -84,14 +87,14 @@ fast_quant.pth
 
 | 组件 | 复用方式 |
 |---|---|
-| `fast_exit/graph.py::GraphStepper` | **FP/quant 共用**：fixed buffer 的 CUDA Graph 捕获/回放、fallback、sync_every |
+| `fast_exit/graph.py::GraphStepper` | **FP-fast/quant-fake 共用**：fixed buffer 的 CUDA Graph 捕获/回放、fallback、sync_every |
 | `fast_exit/policy.py::FastExitPolicy` | **原样复用**：阈值/count/stopped/stop_step 全在 GPU，可被 graph 捕获 |
 | `QuantS4DClassification.backbone.forward_step` | **直接调用**：encoder/q_in/各层/q_block 的全部量化算子 |
 | `q_head` / `decoder` | **直接调用**：池化后激活量化 + 分类头 |
 | `QuantS4DRecurrentKernel.forward_step(u, state=...)` | 新增固定 buffer 原地更新模式，普通 streaming 语义不变 |
 | `QuantExitModel` / `load_ptq_exit_model` | PTQ 构建与校准复用（`quant/runtime.py`） |
 
-`QuantFastS4DExitModel._step_core()` 与 FP 版同构：`x_buf → 量化骨干单步 → 冻结
+`QuantFastS4DExitModel._step_core()` 与 FP-fast 版同构：`x_buf → 量化骨干单步 → 冻结
 已退出样本的状态/池化 → q_head → decoder → 冻结 final → policy.step`；所有中间状态
 都是预分配 buffer，满足 CUDA Graph 回放要求。停止样本的状态用实/虚部分别
 `torch.where` 冻结（兼容旧版 torch 的 complex 支持）。
@@ -130,7 +133,7 @@ RTX 3080 实测（`--atol 1e-4`；实际远低于）：
 | CIC pixel QAT-w4a6 | early-exit (tau=0.999) | 1600 | 1600.0 | 7354.1 | 8369.0 | **897.6** | 8.2× | 9.3× |
 
 - `eager full` = 原模型逐步递推全段（无早退）；`eager stream` = 原模型 streaming + host 策略；
-- fast 每步约 **0.56—0.59 ms**；FP fast 版约 0.14 ms/步，量化版多出的开销来自每步
+- fast 每步约 **0.56—0.59 ms**；FP-fast 版约 0.14 ms/步，量化版多出的开销来自每步
   状态/激活量化器（多次 `div/round/clamp/mul` 小 kernel），graph 只消除了 launch 开销；
 - 相对 eager streaming 稳定 **8.7—9.3×**；early-exit 越早，相对 eager full 的收益越大
   （pixel 例子 66×）。样本数 n=2—4（eager batch1 太慢），每步时间在样本间很稳定。
@@ -141,8 +144,8 @@ RTX 3080 实测（`--atol 1e-4`；实际远低于）：
 
 ```text
 fast_exit/
-├── graph.py            # GraphStepper（FP/quant 共用）
-├── model.py            # FP fast（继承 GraphStepper）
+├── graph.py            # GraphStepper（FP-fast/quant-fake 共用）
+├── model.py            # FP-fast（继承 GraphStepper）
 ├── quant_model.py      # QuantFastS4DExitModel
 ├── quant_convert.py    # QAT/PTQ -> fast_quant.pth；load_quant_fast_model
 ├── quant_parity.py     # fast vs quant streaming 等价性

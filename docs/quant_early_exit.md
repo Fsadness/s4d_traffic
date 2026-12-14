@@ -1,5 +1,9 @@
 # 量化模型的顺序递推与提前退出（quant early exit）
 
+> 命名：本文写于 quant-true 之前，文中的 **FP 模型/FP 流式路径** 指原始 FP
+> （对应 FP-native / FP-fast）；量化模型的 fake 路径为 **quant-fake**；
+> quant-fp32-state / quant-true 是后续 B2/B5 的路径名。
+>
 > 目标：为量化模型补上与 FP 模型 `models/networks/s4d_classification.py` 的
 > `streaming=True` 分支**同构**的顺序递推 / 提前退出能力，并复用 `policies/` 里的
 > 退出策略（策略只依赖 logits，与是否量化无关）。
@@ -82,7 +86,7 @@ python scripts/quant/quant_exit_eval.py \
 
 ## 3. 语义与口径
 
-- **退出时刻的 logits**：与 FP 一致，早退样本的预测固定在退出时刻，而不是循环
+- **退出时刻的 logits**：与 FP-native 一致，早退样本的预测固定在退出时刻，而不是循环
   最后一轮的 logits；
 - **full 基线**：`forward_step_logits(x)[:, -1]`，即同一权重的逐步全长递推；
 - **ragged batching**：`sync_every>1` 时每 k 步才做一次 device→host 同步与压缩，
@@ -246,8 +250,8 @@ python scripts/quant/quant_exit_eval.py --ckpt-dir <exp> --quant-ckpt <...> \
 2. **仅静态校准**：`calibration="dynamic"` 每步重算 scale，无法与流式状态机/常量
    缓存配合；流式部署请使用 `static`。
 3. **仅推理**：流式路径假设 `eval()` + 量化开启（与 PTQ/QAT 评估一致）。
-4. **fast_exit 折叠模型尚未覆盖量化**：FP 的 `fast_exit/`（batch-1 CUDA Graph
-   折叠模型）目前只支持 FP 模型；量化版的折叠导出可作为后续工作。
+4. **fast_exit 折叠模型尚未覆盖量化**：FP-fast 的 batch-1 版本（`fast_exit/`，
+  折叠 + CUDA Graph）当时只支持原始 FP 模型；量化版的折叠导出可作为后续工作。
 5. `prenorm` 时 q_in/q_block 的位置与整段 forward 保持完全一致（逐 token 应用）。
 
 ## 5. 等价性测试

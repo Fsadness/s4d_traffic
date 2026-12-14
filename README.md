@@ -358,10 +358,27 @@ logits, info = model.predict(x)
 - **延迟注意**：early exit 相对 recurrent 全段在 batch=1 约 1.1–2.0×，batch>1 可能更慢；
   相对 conv 全段通常没有收益。详见 [docs/early_exit.md](docs/early_exit.md)。
 
+### 路径命名约定
+
+后续时延表与报告统一使用下面的**路径名**（指运行路径，不改变模型本身）：
+
+| 路径名 | 含义 | 对应实现 |
+|---|---|---|
+| **FP-native** | 原始 FP + 原始 ragged 早退（B5） | `Model.forward_stream_ragged` |
+| **FP-fast** | 原始 FP + 折叠 chunk/bucket CUDA Graph（B6；batch=1 旧 fast 为其前置版本） | `fast_exit/model.py`、`bucket.py` |
+| **FP-custom** | 原始 FP 的自定义 kernel（预留） | — |
+| **quant-fp32-state** | 量化 dequant 权重 + FP32 状态（B2 的 `fp32`） | `mode="fp32_state"`（旧 `fp32` 兼容别名） |
+| **quant-fake** | 量化 dequant 权重 + 状态 fake-quant | `mode="fp32_fake"` |
+| **quant-true** | int8 码/折叠有效权重 + 整数递推 | `mode="int8"` |
+
+注意：`quant-fp32-state` **不是**原始 FP；它仍使用量化权重/量化 tail/激活量化，
+只把递推状态换成 FP32。原始 FP 的端到端路径是 FP-native / FP-fast。
+
 ### Batch=1 fast 模型（折叠 + CUDA Graph）
 
 `fast_exit/` 把 checkpoint（或已有 bundle）转成一个单文件 `fast.pth`：
 扁平参数、batch=1 专用、GPU 侧早退策略、可选 CUDA Graph。权重不变，early-exit 接口保留。
+这是 **FP-fast** 的 batch=1 版本；B6 的 `FastBucketExitModel` 将其推广到 batch/bucket。
 
 ```bash
 # 从 exp_dir 或 early_exit bundle 转换；bundle 会自动带上 exit_policy
@@ -394,11 +411,11 @@ RTX 3080 实测（ε=0.5，batch=1）：
   所以 pixel 仍追不上 conv；packet 已接近，但还差约 5×。
 - 详细格式、GPU 侧策略、parity 容差与限制见 [docs/fast_exit.md](docs/fast_exit.md)。
 
-### Quant batch=1 fast（fake-quant + CUDA Graph）
+### Quant batch=1 fast（quant-fake + CUDA Graph）
 
 同一套 `fast_exit` 运行时已扩展到 **PTQ / QAT 量化模型**：复用
 `QuantS4DClassification` 的量化模块与量化器，状态/池化改为固定 buffer，
-支持 `early-exit` 与 `no-early-exit` 两种模式（与 FP 版相同的 payload/CLI 约定）。
+支持 `early-exit` 与 `no-early-exit` 两种模式（与 FP-fast 版相同的 payload/CLI 约定）。
 
 ```bash
 # QAT：no early exit / early exit
@@ -423,12 +440,12 @@ python scripts/quant/quant_fast_exit.py bench  --fast fast.pth --split valid --m
 - RTX 3080 / CIC packet QAT-w4a6：fast early-exit **77.6 ms**（132 步）vs eager streaming
   674.8 ms（**8.7×**）、eager full 1449 ms（**18.7×**）；no-exit 179.9 ms（8.1×/8.8×）。
 - parity：逐 step max\|Δ\| ≈ 1e-6，`stop_step`/预测完全一致。
-- 每步约 0.56 ms（FP fast 约 0.14 ms），差额来自每步状态/激活量化器；详见
+- 每步约 0.56 ms（FP-fast 约 0.14 ms），差额来自每步状态/激活量化器；详见
   [docs/quant_fast_exit.md](docs/quant_fast_exit.md)。
 
-### INT8 true-quant 推理（Phase A）
+### quant-true 推理（Phase A）
 
-PTQ/QAT 仍用 fake quant；推理时可用 `to_true_quant(model)` 把 SSM 递推核切到
+PTQ/QAT 仍用 quant-fake；推理时可用 `to_true_quant(model)` 把 SSM 递推核切到
 INT8 整数参考路径（A/B/state/C + Q28 requant），支持 GELU/qGELU、早退与
 CUDA Graph：
 
@@ -443,12 +460,13 @@ python scripts/quant/true_quant_eval.py --datasets cic_packet \
 ```
 
 CIC/Android × packet/compressed × PTQ-INT8/PTQ-W4A6/QAT-W4A6 共 12 个模型，
-true vs fake test acc 最大 |Δ|=0.31pp。详见 [docs/true_quant.md](docs/true_quant.md)。
+quant-true vs quant-fake test acc 最大 |Δ|=0.31pp。详见 [docs/true_quant.md](docs/true_quant.md)。
 
 ### Batch CUDA Graph（no early exit，B=8/32）
 
-`fast_exit/batch_graph.py` 对固定 `(B,L)` 的全段前向（FP conv / FP recurrent /
-QAT / PTQ）做整段 CUDA Graph 捕获；不涉及早退，用于 batch 化吞吐基线：
+`fast_exit/batch_graph.py` 对固定 `(B,L)` 的全段前向（FP（原始 FP）conv /
+FP（原始 FP）recurrent / quant-fake（QAT/PTQ））做整段 CUDA Graph 捕获；
+不涉及早退，用于 batch 化吞吐基线：
 
 ```bash
 python scripts/batch_graph_eval.py --source <exp> --kind qat \
@@ -456,16 +474,18 @@ python scripts/batch_graph_eval.py --source <exp> --kind qat \
     --split valid --max-batches 4 --device cuda
 ```
 
-RTX 3080 实测（packet L=320）：FP recurrent B=32 **0.633 ms/样本**（4.96×）；
-QAT fake B=32 **2.30 ms/样本**（6.8×）；FP conv B=32 已接近必要计算（1.19×）。
+RTX 3080 实测（packet L=320）：FP 全段 batch graph（recurrent，原始 FP）B=32
+**0.633 ms/样本**（4.96×）；quant-fake（QAT）B=32 **2.30 ms/样本**（6.8×）；
+FP 全段 batch graph（conv，原始 FP）B=32 已接近必要计算（1.19×）。
 详见 [docs/batch_graph.md](docs/batch_graph.md)。
 
-### Phase B B0/B1：FP32 vs INT8 persistent 递推 kernel
+### Phase B B0/B1：quant-fp32-state / quant-fake vs quant-true 递推 kernel
 
 `quant/int_kernel.cu` 用同骨架（warp-per-(batch,head)、状态寄存器、warp 归约）
-实现 B0（FP32 nofake/fake）与 B1（int8 码 + int32 累加 + QF requant）。RTX 3080、
-CIC packet QAT：**B32 int8/FP = 1.07×**、pixel B32 **1.02×**；B1 为 1.42—1.54×
-（延迟受限）；int8 kernel 与同 F 整数参考逐元素 0.0 误差。
+实现 B0（quant-fp32-state / quant-fake）与 B1（quant-true：int8 码 + int32 累加 +
+QF requant）。RTX 3080、CIC packet QAT：**B32 quant-true/quant-fp32-state = 1.07×**、
+pixel B32 **1.02×**；B1 为 1.42—1.54×（延迟受限）；quant-true kernel 与同 F
+整数参考逐元素 0.0 误差。
 
 ```bash
 bash quant/build_int_kernel.sh
@@ -478,9 +498,10 @@ python scripts/quant/int_kernel_eval.py --source <exp> --quant-ckpt <quant_best.
 ### Phase B2：B0/B1 接入整模型
 
 `CudaRecurrenceBackend` 把每层 SSM 递推替换为 B0/B1 kernel（层尾仍 PyTorch）；
-支持 `--clip`（int8 kernel per-head clip，0=关闭）。CIC packet 全量 test：
-**int8 vs fake +0.41pp（QAT）/+0.31pp（PTQ）**；B=32 整模型 **int8/FP = 1.04×**
-（QAT）/1.13×（PTQ），相对 fake CUDA Graph 约 12.6×。
+支持 `--clip`（quant-true kernel per-head clip，0=关闭）。CIC packet 全量 test：
+**quant-true vs quant-fake +0.41pp（QAT）/+0.31pp（PTQ）**；B=32 整模型
+**quant-true/quant-fp32-state = 1.04×**（QAT）/1.13×（PTQ），相对 quant-fake
+整段 CUDA Graph 约 12.6×。
 
 ```bash
 python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
@@ -492,8 +513,8 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 ### Phase B3：CUDA Graph + chunked early-exit
 
 - B2 整模型 CUDA Graph（B=1/8/32）：B=1 **0.58 ms/批**、B=8 1.20 ms/批、
-  B=32 5.37 ms/批；int8 graph ≈ fp32_fake graph（1.03—1.06×）。
-- chunked early-exit 原型（test 全量，chunk=16）：int8 exit_acc 93.90%、Δ−0.36pp、
+  B=32 5.37 ms/批；quant-true graph ≈ quant-fake graph（1.03—1.06×）。
+- chunked early-exit 原型（test 全量，chunk=16）：quant-true exit_acc 93.90%、Δ−0.36pp、
   mean steps 166.4、work 52.0%；功能可用，但墙钟（6.5 ms/样本）仍慢于整模型
   graph（0.168 ms/样本），bucket/warp 级 GPU 策略尚未实现。
 
@@ -503,7 +524,7 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 
 - chunked early-exit 改为 **bucket graph（1..32）+ 向量化 conf-static 策略**：
   chunk32 墙钟 **6.37 → 0.404 ms/样本（15.8×）**；
-- 与整模型 graph（0.168 ms/样本，B=32）相比：chunk160 0.202 ms（1.20× 慢）、
+- 与 quant-true 整模型 graph（0.168 ms/样本，B=32）相比：chunk160 0.202 ms（1.20× 慢）、
   chunk128 0.222 ms、chunk64 0.270 ms；**可行精度下整模型 graph 仍最快**；
   tau=0.9 可到 0.159 ms 但 acc 崩到 59.4%。
 
@@ -512,26 +533,26 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 ### Phase B5：packet 早退 ε=0.5（重新标定 + batch 1/8/32）
 
 - 预热门控前缀不分 chunk（gate=ceil(rho_min·L)-1），只对门控后做 chunk；
-- valid 上对 FP / fake / true 分别重搜 conf-static（ε=0.5）；
-  CIC：FP 98.82%，PTQ-INT8 97.80%，PTQ-W4A6 95.13→95.59（fake→true），
-  QAT-W4A6 94.26→94.46；早退 Δ：FP 0.10、PTQ-INT8 fake/true 0.26/0.67、
-  PTQ-W4A6 0.00/0.05、QAT 0.26/0.51pp；
-- batch 1/8/32 时延（CIC，ms/样本）：FP 188.5/44.7/13.4；
-  quant true B32 约 0.27—0.31 ms；Android 类似。
+- valid 上对 FP-native / quant-fake / quant-true 分别重搜 conf-static（ε=0.5）；
+  CIC：FP-native 98.82%，PTQ-INT8 97.80%，PTQ-W4A6 95.13→95.59
+  （quant-fake→quant-true），QAT-W4A6 94.26→94.46；早退 Δ：FP-native 0.10、
+  PTQ-INT8 quant-fake/quant-true 0.26/0.67、PTQ-W4A6 0.00/0.05、QAT 0.26/0.51pp；
+- batch 1/8/32 时延（CIC，ms/样本）：FP-native 188.5/44.7/13.4；
+  quant-true B32 约 0.27—0.31 ms；Android 类似。
 
 详见 [docs/b5_packet_early_exit.md](docs/b5_packet_early_exit.md)。
 
-### FP fast batch / bucket CUDA Graph
+### FP-fast batch / bucket CUDA Graph
 
 - `FastExitPolicy`/`FastS4DExitModel` 支持 batch；新增 `FastBucketExitModel`
   （chunk=32 的 mask-free chunk 图 + 向量化 conf-static + active-bucket 切换），
   复用 `FastS4DExitModel` 的 `_step_core`；
-- CIC packet：B=1 bucket **13.66 ms/样本**（native ragged 188.5，**13.8×**）；
-  B=32 bucket **1.417 ms**（native 13.37，**9.4×**）；B=32 全量 test
+- CIC packet：B=1 bucket **13.66 ms/样本**（FP-native 188.5，**13.8×**）；
+  B=32 bucket **1.417 ms**（FP-native 13.37，**9.4×**）；B=32 全量 test
   **1.170 ms/样本**，acc 98.719%；
 - Android B=32 全量 **1.358 ms/样本**，acc 83.527%；B=8 vs B=1 逐样本差 3.8e-6；
 - 早退在 B=1 有效（13.66 vs 25.81），B=8/32 收益很小；packet 上 FP 最优仍是
-  无早退全段 graph（FP conv B32 0.070 ms / recurrent 0.633 ms）。
+  无早退全段 graph（FP conv B32 0.070 ms / recurrent 0.633 ms，原始 FP）。
 
 详见 [docs/fp_fast_bucket.md](docs/fp_fast_bucket.md)。
 
@@ -598,13 +619,14 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 │   ├── runtime.py           # ExitModel + load_exit_model + evaluate
 │   ├── cli.py               # calibrate / show / evaluate / infer / export
 ├── fast_exit/               # batch=1 折叠模型 + CUDA Graph
-│   ├── graph.py             # GraphStepper（FP/quant 共用的 graph 运行时）
+│   ├── graph.py             # GraphStepper（FP-fast/quant-fake 共用的 graph 运行时）
 │   ├── model.py             # FastS4DExitModel + load_fast_exit_model
+│   ├── bucket.py            # FastBucketExitModel（FP-fast batch/bucket chunk graph）
 │   ├── policy.py            # GPU 侧阈值/停止条件
 │   ├── convert.py           # checkpoint/bundle -> 单文件 fast.pth
 │   ├── parity.py            # 逐 step 等价性
 │   ├── bench.py             # conv vs eager vs fast
-│   ├── quant_model.py       # QuantFastS4DExitModel（fake-quant fast）
+│   ├── quant_model.py       # QuantFastS4DExitModel（quant-fake fast）
 │   ├── quant_convert.py     # PTQ/QAT -> fast_quant.pth
 │   ├── quant_parity.py      # quant fast vs streaming 等价性
 │   ├── quant_bench.py       # eager full / eager stream / quant fast
@@ -614,21 +636,22 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── scripts/quant/           # 量化入口：ptq_eval / qat_train / diag_components
 ├── scripts/early_exit.py    # 早退标定/打包/评估/推理 CLI
 ├── scripts/fast_exit.py  # batch=1 fast 转换/等价性/延迟 CLI
-├── scripts/quant/quant_fast_exit.py  # fake-quant batch=1 fast CLI
-├── scripts/batch_graph_eval.py       # FP/quant batch graph 实测 CLI
+├── scripts/fp_fast_bucket_eval.py    # FP-fast batch/bucket CUDA Graph 实测 CLI
+├── scripts/quant/quant_fast_exit.py  # quant-fake batch=1 fast CLI
+├── scripts/batch_graph_eval.py       # FP（原始 FP）/quant-fake batch graph 实测 CLI
 ├── configs/quant/           # 量化策略文件（含按序列位置分段）
 ├── docs/quantization.md     # 量化实验说明
 ├── docs/early_exit.md       # 早退工程化说明
-├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph 说明
-├── docs/quant_fast_exit.md  # fake-quant batch=1 fast 说明
+├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph（FP-fast batch=1）说明
+├── docs/quant_fast_exit.md  # quant-fake batch=1 fast 说明
 ├── docs/batch_graph.md      # batch CUDA Graph（no early exit）说明
-├── docs/true_quant.md       # INT8 true-quant 推理（Phase A）说明
+├── docs/true_quant.md       # quant-true 推理（Phase A）说明
 ├── docs/int_kernel_b01.md   # Phase B B0/B1 persistent kernel
 ├── docs/b2_full_model.md    # Phase B2 整模型接入
 ├── docs/b3_graph_early_exit.md  # Phase B3 CUDA Graph + chunked early-exit
 ├── docs/b4_bucket_graph.md  # Phase B4 bucket CUDA Graph 早退
 ├── docs/b5_packet_early_exit.md  # Phase B5 packet ε=0.5 早退与 batch 1/8/32
-├── docs/fp_fast_bucket.md  # FP fast batch / bucket CUDA Graph
+├── docs/fp_fast_bucket.md  # FP-fast batch / bucket CUDA Graph
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序

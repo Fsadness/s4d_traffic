@@ -1,6 +1,7 @@
 """Phase B B0/B1：S4D 单层递推 CUDA kernel 的 ctypes 封装。
 
-B0 = fp32 persistent（nofake/fake），B1 = int8 persistent；同一骨架。
+B0 = quant-fp32-state（nofake）/ quant-fake（fake），B1 = quant-true；同一骨架。
+内部 kernel 仍以 fp32/int8 命名；文档统一路径名见 README。
 编译：bash quant/build_int_kernel.sh（或直接 nvcc，见脚本）。
 """
 

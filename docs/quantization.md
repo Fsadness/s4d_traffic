@@ -1,5 +1,9 @@
 # 量化实验（Edge AI）
 
+> 命名：本文的 FP / FP best.pth 指**原始 FP**（对应 FP-native / FP-fast 的权重来源）；
+> 训练与 PTQ/QAT 的 fake 路径为 **quant-fake**；INT8 推理为 **quant-true**；
+> 量化 dequant 权重 + FP32 状态为 **quant-fp32-state**（B2 起）。
+
 复刻论文 **[Quantizing Small-Scale State-Space Models for Edge AI](https://arxiv.org/abs/2506.12480)**
 （Zhao et al., 2025），作用对象是主仓 `experiments/<...>/best.pth` 里的 S4D 流量分类模型。
 
@@ -295,7 +299,7 @@ FP best.pth
 
 ## 8. 顺序递推与提前退出（量化模型）
 
-与 FP 模型 `models/networks/s4d_classification.py` 的 `streaming=True` 分支同构，
+与原始 FP 模型 `models/networks/s4d_classification.py` 的 `streaming=True` 分支同构，
 量化模型提供 `reset_state / forward_step / forward_step_logits /
 forward_prefix_logits / forward_stream_ragged`，并复用 `policies/` 的退出策略
 （策略只依赖 logits，与量化无关）。
@@ -321,7 +325,7 @@ python scripts/quant/quant_exit_eval.py \
 streaming 的逐比特对齐需要 `deterministic_quant_inference()`（关闭 cudnn TF32）。
 详见 [docs/quant_early_exit.md](quant_early_exit.md)。
 
-### 8.1 batch=1 fast 量化模型（fake-quant + CUDA Graph）
+### 8.1 batch=1 fast 量化模型（quant-fake + CUDA Graph）
 
 `fast_exit/` 已扩展到 PTQ/QAT 量化模型：复用同一套 `GraphStepper`/`FastExitPolicy`
 与 payload/CLI 约定，支持 early-exit / no-early-exit，batch=1 时相对 eager
@@ -335,10 +339,10 @@ python scripts/quant/quant_fast_exit.py convert --source <exp> \
 
 详见 [docs/quant_fast_exit.md](quant_fast_exit.md)。
 
-### 8.2 INT8 true-quant 推理（Phase A）
+### 8.2 quant-true 推理（Phase A）
 
 推理时可用 `from quant.true_quant import to_true_quant; to_true_quant(model)`
 把 SSM 递推核切到整数参考实现（A/B/state/C + Q28 requant）；PTQ/QAT 训练与
-fake 路径不变。CIC/Android × packet/compressed × 3 种量化共 12 个模型，
-true vs fake test acc 最大 |Δ|=0.31pp；GELU/qGELU、早退、CUDA Graph 均可运行。
+quant-fake 路径不变。CIC/Android × packet/compressed × 3 种量化共 12 个模型，
+quant-true vs quant-fake test acc 最大 |Δ|=0.31pp；GELU/qGELU、早退、CUDA Graph 均可运行。
 详见 [docs/true_quant.md](true_quant.md)。

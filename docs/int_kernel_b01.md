@@ -1,8 +1,12 @@
-# Phase B B0/B1：FP32 vs INT8 persistent 递推 kernel
+# Phase B B0/B1：quant-fp32-state / quant-fake vs quant-true 递推 kernel
 
 > 范围：B0/B1 是 **kernel 级**对比（单层递推 + C 读出）。D / qGELU / 激活量化 /
 > Conv1x1 / GLU / LN / decoder 仍由 PyTorch 执行；整网接入、CUDA Graph 与
 > early-exit 属于后续 B2/B3，本轮未做。
+>
+> 命名：`quant-fp32-state` = 量化 dequant 权重 + FP32 状态（旧 `fp32 nofake`）；
+> `quant-fake` = 同权重 + 每步状态 fake-quant；`quant-true` = int8 码/整数递推。
+> 三者都使用**量化模型的权重与 tail**；原始 FP 路径是 FP-native / FP-fast。
 
 ## 1. 同骨架设计
 
@@ -16,9 +20,9 @@
 
 | 模式 | 数据通路 | 说明 |
 |---|---|---|
-| B0 `fp32 nofake` | fp32 状态/权重 + clip ±50 | 递推的 FP32 基线 |
-| B0 `fp32 fake` | fp32 + 每步 fake-quant 状态（round/clamp/dequant） | 对应现有 fake 数学 |
-| B1 `int8` | int8 码状态/权重 + int32 累加 + QF requant + 饱和 | 真整数 |
+| B0 `quant-fp32-state`（旧 `fp32 nofake`） | fp32 状态/权重 + clip ±50 | 量化模型内的 FP32 状态基线 |
+| B0 `quant-fake`（旧 `fp32 fake`） | fp32 + 每步 fake-quant 状态（round/clamp/dequant） | 对应 fake 数学 |
+| B1 `quant-true`（旧 `int8`） | int8 码状态/权重 + int32 累加 + QF requant + 饱和 | 真整数 |
 
 ### B1 的优化：乘子/零点折叠
 
@@ -51,13 +55,13 @@ PTQ 用 `--ptq-json/--ptq-label/--fp-ckpt`；`--fixed-point-bits` 可强制 F（
 
 ## 3. Parity（首个样本、第一层、同 F 参考）
 
-| 模型 | fp vs ref | fake vs ref | int8 vs ref |
+| 模型 | quant-fp32-state vs ref | quant-fake vs ref | quant-true vs ref |
 |---|---:|---:|---:|
 | CIC packet QAT | 7.4e-6 | 7.2e-7 | **0.0** |
 | CIC packet PTQ | 3.2e-6 | 0.269（参考 fp32 顺序差异） | **0.0** |
 | CIC pixel QAT | 1.2e-3（L=1600 累加顺序） | 1.4e-6 | **0.0** |
 
-> int8 与同 F 整数参考逐元素一致；FP 的差异来自 CUDA/ PyTorch 求和顺序与 1600 步
+> quant-true 与同 F 整数参考逐元素一致；quant-fp32-state 的差异来自 CUDA/PyTorch 求和顺序与 1600 步
 > 浮点累计，不影响精度/时延结论。
 
 ## 4. Kernel 级时延（RTX 3080，4 层递推合计）
@@ -66,7 +70,7 @@ PTQ 用 `--ptq-json/--ptq-label/--fp-ckpt`；`--fixed-point-bits` 可强制 F（
 
 ### CIC packet QAT（L=320）
 
-| B | FP nofake ms/批 | int8 ms/批 | FP µs/step | int8 µs/step | **int8/FP** |
+| B | quant-fp32-state ms/批 | quant-true ms/批 | quant-fp32-state µs/step | quant-true µs/step | **quant-true/quant-fp32-state** |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 0.414 | 0.637 | 1.29 | 1.99 | **1.54×** |
 | 8 | 0.442 | 0.667 | 1.38 | 2.08 | **1.51×** |
@@ -74,7 +78,7 @@ PTQ 用 `--ptq-json/--ptq-label/--fp-ckpt`；`--fixed-point-bits` 可强制 F（
 
 ### CIC pixel QAT（L=1600）
 
-| B | FP nofake ms/批 | int8 ms/批 | FP µs/step | int8 µs/step | **int8/FP** |
+| B | quant-fp32-state ms/批 | quant-true ms/批 | quant-fp32-state µs/step | quant-true µs/step | **quant-true/quant-fp32-state** |
 |---:|---:|---:|---:|---:|---:|
 | 1 | 0.598 | 0.846 | 0.37 | 0.53 | **1.42×** |
 | 8 | 1.192 | 1.283 | 0.75 | 0.80 | **1.08×** |
@@ -82,7 +86,7 @@ PTQ 用 `--ptq-json/--ptq-label/--fp-ckpt`；`--fixed-point-bits` 可强制 F（
 
 ### CIC packet PTQ-W4A6（L=320）
 
-| B | FP µs/step | int8 µs/step | **int8/FP** |
+| B | quant-fp32-state µs/step | quant-true µs/step | **quant-true/quant-fp32-state** |
 |---:|---:|---:|---:|
 | 1 | 1.31 | 1.99 | **1.52×** |
 | 8 | 1.40 | 2.04 | **1.45×** |
@@ -90,17 +94,17 @@ PTQ 用 `--ptq-json/--ptq-label/--fp-ckpt`；`--fixed-point-bits` 可强制 F（
 
 ### 读法
 
-1. **B ≥ 8 时 int8 与 FP 优化程度相当**：pixel B=8 1.08×、B=32 **1.02×**；packet B=32 **1.07×**。
-2. **B=1 仍是延迟受限**：int8 的 requant 依赖链更长，约 1.4—1.54×；与已往
+1. **B ≥ 8 时 quant-true 与 quant-fp32-state 优化程度相当**：pixel B=8 1.08×、B=32 **1.02×**；packet B=32 **1.07×**。
+2. **B=1 仍是延迟受限**：quant-true 的 requant 依赖链更长，约 1.4—1.54×；与已往
    `int_kernel_bench` 的“B1 int8 更慢、B≥8 基本持平”结论一致。
-3. 与 `fp32-fake` 对比：fake 相对 FP 约 1.07—1.23×，说明 B1 的 int8 折叠后
+3. 与 quant-fake 对比：quant-fake 相对 quant-fp32-state 约 1.07—1.23×，说明 quant-true 折叠后
    开销已低于每步 fake-quant 的 fp32 路径。
-4. **3080 上没有 int8 逐元素 SIMD**，因此这里看到的是“int8 ≈ FP”（B≥8），不是
+4. **3080 上没有 int8 逐元素 SIMD**，因此这里看到的是“quant-true ≈ quant-fp32-state”（B≥8），不是
    4×；要 3—4× 需 Orin ARM NEON / Cortex-M / x86 VNNI 的 int8 SIMD 路径。
 
 ## 5. 精度（F=22，CIC packet 全量 test）
 
-| 模型 | fake acc | true acc (F=22) | Δpp |
+| 模型 | quant-fake acc | quant-true acc (F=22) | Δpp |
 |---|---:|---:|---:|
 | PTQ-INT8 | 97.796 | 97.796 | 0.000 |
 | PTQ-W4A6 | 95.131 | 95.592 | +0.461 |

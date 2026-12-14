@@ -15,6 +15,20 @@ from quant.int_kernel import (
     fp32_layer, fp32_layer_chunk, int8_layer_opt, int8_layer_opt_chunk,
 )
 
+# 量化路径的统一命名（文档/时延表）；内部 mode 保持短名。
+QUANT_PATH_NAMES = {
+    "int8": "quant-true",
+    "fp32_fake": "quant-fake",
+    "fp32_state": "quant-fp32-state",
+}
+LEGACY_MODE_ALIASES = {"fp32": "fp32_state"}
+
+
+def mode_path_name(mode):
+    """内部 mode -> 统一路径名（兼容旧的 fp32 别名）。"""
+    canonical = LEGACY_MODE_ALIASES.get(mode, mode)
+    return QUANT_PATH_NAMES.get(canonical, canonical)
+
 
 def layer_params(kernel, F):
     """导出一层的 FP dequant 权重 + int8 折叠权重（与 int_kernel_eval 同口径）。"""
@@ -108,13 +122,16 @@ def int8_clip_code(s_h, F, clip):
 class CudaRecurrenceBackend:
     """整模型 forward 的 B0/B1 递推后端（层尾/池化/decoder 仍 PyTorch）。"""
 
-    MODES = ("int8", "fp32_fake", "fp32")
+    MODES = ("int8", "fp32_fake", "fp32_state")
+    LEGACY_MODES = LEGACY_MODE_ALIASES
 
     def __init__(self, model, mode="int8", clip=None, fixed_point_bits=None):
+        mode = self.LEGACY_MODES.get(mode, mode)
         if mode not in self.MODES:
             raise ValueError(f"mode must be one of {self.MODES}")
         self.model = model
         self.mode = mode
+        self.path_name = QUANT_PATH_NAMES[mode]
         self.kernels = [layer.kernel for layer in model.backbone.s4_layers]
         tmp = [layer_params(k, 22) for k in self.kernels]
         if fixed_point_bits:
@@ -151,6 +168,7 @@ class CudaRecurrenceBackend:
     def describe(self):
         return {
             "mode": self.mode,
+            "path_name": self.path_name,
             "fixed_point_bits": self.F,
             "clip": self.clip,
             "clip_active_heads": self.clip_active,

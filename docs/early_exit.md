@@ -3,6 +3,9 @@
 本文说明 `early_exit/` 包的设计与用法：给定一个**已完成训练**的 S4D 分类 checkpoint、
 一个精度损失预算 `ε` 和一个 early-exit 方案，自动完成轨迹抽取、参数搜索、打包与加载。
 
+> 命名：本文的原始 FP 模型 + ragged 早退即 **FP-native**；conv 全段是原始 FP 的
+> 全段前向（无早退）；FP-fast / quant-fake / quant-true 见 README 命名约定。
+
 > 核心事实：early exit 是**推理期策略**，不改变权重。所谓“新模型”是一个
 > **bundle**：原 `best.pth` + `config.yaml` + `exit_policy.json` + 标定证据 + manifest。
 > `load_exit_model()` 把权重和策略一起加载，得到一个可早退的 `ExitModel`。

@@ -1,10 +1,12 @@
 # Phase B4：chunked early-exit 的 bucket CUDA Graph
 
 > B3 的 chunked early-exit 墙钟受每 chunk 的 tail/逐 token 策略/decoder 拖累
-> （6.5 ms/样本，远慢于整模型 graph 0.168 ms/样本）。B4 做两件事：
+> （6.5 ms/样本，远慢于 quant-true 整模型 graph 0.168 ms/样本）。B4 做两件事：
 > ① 把每 chunk 的 **chunk forward + pool/q_head/decoder(logits_all)** 捕获为按
 > batch 分桶的 CUDA Graph；② `conf-static` 策略改为 **GPU 向量化**（每 chunk 一次
 > 计算所有 token 的 stop/计数），去掉逐 token 策略/解码器调用。
+>
+> 命名：内部 mode `fp32_fake` = **quant-fake**，`int8` = **quant-true**。
 
 ## 1. 实现
 
@@ -19,25 +21,25 @@
     其他策略/稳定预测回退逐 token 循环。
 - `quant/int_kernel.py`：chunk kernel 支持 `state_out`（固定 state buffer 原地写），
   供 graph 捕获；`quant/int_kernel.cu` 对应 chunk kernel。
-- `scripts/quant/b4_eval.py`：eager chunked vs bucket graph（int8/fp32_fake）。
+- `scripts/quant/b4_eval.py`：eager chunked vs bucket graph（quant-true / quant-fake）。
 
 ## 2. 结果（CIC packet QAT，test 全量 n=1951，L=320）
 
-full_acc（fake eager）= **94.26%**；policy `conf-static(tau=0.999, patience=2,
+full_acc（quant-fake eager）= **94.26%**；policy `conf-static(tau=0.999, patience=2,
 rho=[0.2,1.0])`；chunk=32，early batch=32，buckets 1..32。
 
 | 模式 | 变体 | exit_acc | Δpp | mean steps | computed steps | work(computed) | latency |
 |---|---|---:|---:|---:|---:|---:|---:|
-| fp32_fake | eager | 93.39 | −0.87 | 166.14 | 181.01 | 56.57% | 6.20 ms/样本 |
-| fp32_fake | **graph** | 93.39 | −0.87 | 166.15 | 181.03 | 56.57% | **0.399 ms/样本** |
-| int8 | eager | 93.85 | −0.41 | 166.39 | 181.50 | 56.72% | 6.37 ms/样本 |
-| int8 | **graph** | 93.85 | −0.41 | 166.31 | 181.42 | 56.69% | **0.404 ms/样本** |
+| quant-fake | eager | 93.39 | −0.87 | 166.14 | 181.01 | 56.57% | 6.20 ms/样本 |
+| quant-fake | **graph** | 93.39 | −0.87 | 166.15 | 181.03 | 56.57% | **0.399 ms/样本** |
+| quant-true | eager | 93.85 | −0.41 | 166.39 | 181.50 | 56.72% | 6.37 ms/样本 |
+| quant-true | **graph** | 93.85 | −0.41 | 166.31 | 181.42 | 56.69% | **0.404 ms/样本** |
 
 - bucket graph 把 chunked early-exit 从 **6.37 → 0.404 ms/样本（15.8×）**；
 - graph 与 eager 的 exit_acc/步数一致（向量化策略与逐 token 语义对齐）；
 - bucket graph 捕获耗时 0.65—0.70 s；`graph_errors={}`。
 
-### chunk 大小（int8，graph，同 policy）
+### chunk 大小（quant-true，graph，同 policy）
 
 | chunk | exit_acc | Δpp | computed steps | work(computed) | latency |
 |---:|---:|---:|---:|---:|---:|
@@ -48,10 +50,10 @@ rho=[0.2,1.0])`；chunk=32，early batch=32，buckets 1..32。
 
 ## 3. 与整模型 CUDA Graph 对比（关键）
 
-B3 的整模型 CUDA Graph（no early exit，B=32，full_acc 94.26%）：
+B3 的 quant-true 整模型 CUDA Graph（no early exit，B=32，full_acc 94.26%）：
 **5.37 ms/批 = 0.168 ms/样本**。
 
-| 方案（B=32） | exit/full acc | work | latency |
+| 方案（B=32，quant-true） | exit/full acc | work | latency |
 |---|---:|---:|---:|
 | 整模型 graph（no early exit） | 94.26% | 100% | **0.168 ms/样本** |
 | 早退 bucket graph，chunk=160 | 94.16% | 69.1% | 0.202 ms/样本（**1.20× 慢**） |
@@ -63,7 +65,7 @@ B3 的整模型 CUDA Graph（no early exit，B=32，full_acc 94.26%）：
 **结论**：
 
 1. B4 把早退墙钟从 6.4 ms/样本 压到 **0.40 ms/样本（chunk32）**，接近但仍未超过
-   **整模型 graph 的 0.168 ms/样本**；chunk 越大越接近（chunk160 1.20×）。
+   **quant-true 整模型 graph 的 0.168 ms/样本**；chunk 越大越接近（chunk160 1.20×）。
 2. 原因：chunk 化把一次 L=320 的完整图拆成多次小图，tail/策略/状态拷贝/bucket
    padding 的固定开销叠加；早退虽省 ~43% 计算（chunk32 实际 56.7% work），但
    省下的计算不足以抵消 chunk 开销。chunk160 省 ~31%，开销也小，仍差 20%。
@@ -92,4 +94,4 @@ python scripts/quant/b4_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
   3-stage 仍逐 token 回退；
 - 仅测 CIC packet QAT、B=32；B=1/8 早退、PTQ/pixel 未测；
 - 早退 graph 仍需 tail（D/qGELU/Conv/GLU/LN）未融合；bucket padding 有浪费；
-- 策略阈值沿用 fake 标定，未按 ε 预算重新搜索。
+- 策略阈值沿用 quant-fake 标定，未按 ε 预算重新搜索。

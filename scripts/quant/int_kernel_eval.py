@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Phase B B0/B1：FP32 vs INT8 persistent 递推 kernel 的 parity 与时延。
+"""Phase B B0/B1：quant-fp32-state / quant-fake vs quant-true kernel 的 parity 与时延。
 
-B0: fp32 persistent（nofake / fake 两种）
-B1: int8 persistent（同骨架、int32 累加、QF requant）
+B0: quant-fp32-state（fp32 persistent, nofake）/ quant-fake（+fake state quant）
+B1: quant-true（int8 persistent、int32 累加、QF requant）
 kernel 只做单层递推 + C 读出；D/激活/Conv1x1/GLU/LN 仍由 PyTorch 执行。
 
 用法：

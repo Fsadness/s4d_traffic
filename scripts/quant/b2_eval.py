@@ -24,7 +24,9 @@ import torch  # noqa: E402
 
 from fast_exit.quant_convert import build_quant_source_model  # noqa: E402
 from quant.data import load_experiment_config, make_loader  # noqa: E402
-from quant.int_backend import CudaRecurrenceBackend  # noqa: E402
+from quant.int_backend import (  # noqa: E402
+    CudaRecurrenceBackend, mode_path_name,
+)
 from quant.model import load_quant_checkpoint  # noqa: E402
 
 
@@ -82,9 +84,11 @@ def main():
     ap.add_argument("--batch-sizes", default="1,8,32")
     ap.add_argument("--max-samples", type=int, default=0)
     ap.add_argument("--max-batches", type=int, default=2)
-    ap.add_argument("--modes", default="fp32,fp32_fake,int8")
+    ap.add_argument("--modes", default="fp32_state,fp32_fake,int8",
+                    help="内部模式；统一路径名：fp32_state=quant-fp32-state, "
+                         "fp32_fake=quant-fake, int8=quant-true；旧 fp32 仍兼容")
     ap.add_argument("--clip", type=float, default=None,
-                    help="int8/FP clip(±c)；默认 cfg.state_clip；0=关闭")
+                    help="quant-true/quant-fp32-state clip(±c)；默认 cfg.state_clip；0=关闭")
     ap.add_argument("--fixed-point-bits", type=int, default=0)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--repeats", type=int, default=10)
@@ -100,7 +104,8 @@ def main():
         be = CudaRecurrenceBackend(model, mode=mode, clip=args.clip,
                                    fixed_point_bits=(args.fixed_point_bits or None))
         backends[mode] = be
-        print(f"[backend] {mode}: {be.describe()}", flush=True)
+        print(f"[backend] {mode_path_name(mode)} ({mode}): {be.describe()}",
+              flush=True)
 
     # ---- accuracy ----
     loader = make_loader(cfg, split=args.split, data_dir=args.data_dir,
@@ -109,7 +114,7 @@ def main():
     fake_pred, y = eval_preds(lambda x: model(x), loader, device)
     fake_acc = float(fake_pred.eq(y).float().mean() * 100)
     acc_rows = {"fake_acc": round(fake_acc, 4), "n": int(y.numel())}
-    print(f"[acc] fake={fake_acc:.2f}% n={y.numel()}", flush=True)
+    print(f"[acc] quant-fake (eager)={fake_acc:.2f}% n={y.numel()}", flush=True)
     for mode in modes:
         pred, _ = eval_preds(backends[mode].forward_logits, loader, device)
         acc = float(pred.eq(y).float().mean() * 100)
@@ -117,7 +122,8 @@ def main():
         acc_rows[mode] = {"acc": round(acc, 4),
                           "delta_pp": round(acc - fake_acc, 4),
                           "agree_fake": round(agree, 4)}
-        print(f"[acc] {mode}: acc={acc:.2f}% delta={acc-fake_acc:+.2f}pp "
+        print(f"[acc] {mode_path_name(mode)} ({mode}): acc={acc:.2f}% "
+              f"delta={acc-fake_acc:+.2f}pp "
               f"agree={agree:.2f}%", flush=True)
 
     # ---- latency ----
