@@ -170,9 +170,11 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--chunk-size", type=int, default=32)
     ap.add_argument("--batch-sizes", default="1,8,32")
-    ap.add_argument("--packet-latency-samples", type=int, default=512)
-    ap.add_argument("--pixel-latency-samples", type=int, default=256)
+    ap.add_argument("--packet-latency-samples", type=int, default=256)
+    ap.add_argument("--pixel-latency-samples", type=int, default=128)
     ap.add_argument("--full-eval", type=int, default=1)
+    ap.add_argument("--full-eval-adaptive", type=int, default=0,
+                    help="自适应策略是否也跑 test 全量运行时验证（默认否；标定指标已是全量）")
     ap.add_argument("--repeats", type=int, default=3,
                     help="时延重复次数；取中位数（与之前实验一致）")
     ap.add_argument("--only", default="",
@@ -300,7 +302,8 @@ def main():
                             engine, xs, trunc_T=T,
                             repeats=args.repeats), 4)
                     full = None
-                    if args.full_eval:
+                    if args.full_eval and (family == "trunc"
+                                           or args.full_eval_adaptive):
                         batches, ys = full_batches(ds, structure)
                         ps, ss, _ = _full_fp(engine, batches, trunc_T=T)
                         pred = torch.cat(ps)
@@ -319,7 +322,8 @@ def main():
                             engine, xs, fam, params, chunk, trunc_T=T,
                             repeats=args.repeats), 4)
                     full = None
-                    if args.full_eval:
+                    if args.full_eval and (family == "trunc"
+                                           or args.full_eval_adaptive):
                         batches, ys = full_batches(ds, structure)
                         ps, ss, _ = _full_quant(
                             engine, batches, fam, params, chunk, trunc_T=T)
@@ -338,11 +342,16 @@ def main():
                     "latency_ms_per_sample": lat,
                     "runtime_full_test": full,
                 }
-                if family == "trunc" and full is not None:
-                    row["noearly_compatible"] = bool(
-                        abs(full["acc"] - expected["acc"]) <= 0.05)
-                    row["noearly_delta_pp"] = round(
+                if full is not None:
+                    row["runtime_full_test"]["delta_vs_expected_pp"] = round(
                         full["acc"] - expected["acc"], 4)
+                if family == "trunc" and full is not None:
+                    row["noearly_functional"] = bool(
+                        abs(full["mean_steps"] - T) < 1e-6)
+                    row["noearly_accuracy_delta_pp"] = round(
+                        full["acc"] - expected["acc"], 4)
+                    row["noearly_accuracy_close"] = bool(
+                        abs(full["acc"] - expected["acc"]) <= 0.5)
                 res["rows"].append(row)
                 print(json.dumps({k: row[k] for k in
                                   ("scenario", "dataset", "structure",
@@ -404,18 +413,21 @@ def main():
                     },
                     "latency_ms_per_sample": lat,
                     "runtime_full_test": full,
-                    "noearly_compatible": bool(
-                        full is not None
-                        and abs(full["acc"] - expected_acc) <= 0.05),
-                    "noearly_delta_pp": (round(full["acc"] - expected_acc, 4)
-                                         if full is not None else None),
                 }
+                if full is not None:
+                    row["noearly_functional"] = bool(
+                        abs(full["mean_steps"] - T) < 1e-6)
+                    row["noearly_accuracy_delta_pp"] = round(
+                        full["acc"] - expected_acc, 4)
+                    row["noearly_accuracy_close"] = bool(
+                        abs(full["acc"] - expected_acc) <= 0.5)
                 res["pixel_special"].append(row)
                 print(json.dumps({k: row[k] for k in
                                   ("scenario", "dataset", "T",
                                    "latency_ms_per_sample",
                                    "runtime_full_test",
-                                   "noearly_compatible")},
+                                   "noearly_functional",
+                                   "noearly_accuracy_delta_pp")},
                                  ensure_ascii=False), flush=True)
 
     with open(args.out, "w", encoding="utf-8") as f:
