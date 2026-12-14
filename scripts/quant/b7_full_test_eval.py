@@ -132,13 +132,15 @@ def main():
         if variant == "FP":
             return cal["FP"][ds][st]["families"]["conf-static"]["params"]
         if variant.endswith("-fake"):
-            key = variant
-            if key == "PTQ-INT8-fake":
+            if variant == "PTQ-INT8-fake":
                 return fake_conf[(ds, st)]
+            key = ("PTQ-w4a6-fake" if variant.startswith("PTQ-W4A6")
+                   else "QAT-w4a6-fake")
             return cal["quant_fake"][key][ds][st]["families"]["conf-static"]["params"]
-        key = variant
-        if key == "PTQ-INT8-true":
+        if variant == "PTQ-INT8-true":
             return ptq8_true[(ds, st)]
+        key = ("PTQ-w4a6-true" if variant.startswith("PTQ-W4A6")
+               else "QAT-w4a6-true")
         return cal["quant_true"][key][ds][st]["families"]["conf-static"]["params"]
 
     def run_engine(call, batches, ys):
