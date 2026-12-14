@@ -192,7 +192,8 @@ FP-fast batch=1 单步图或 bucket chunk 图。
 
 ### 2.3 batch=1 单步 graph（FP-fast）
 
-B5 的 batch=1 FP-fast 使用 `FastS4DExitModel` + `GraphStepper`：
+B5 的 batch=1 **单步 fast path** 使用 `FastS4DExitModel` + `GraphStepper`
+（B5 的 FP-fast `bucket_exit` 则走第 2.4 节的 bucket path）：
 
 - 先对单步 `_step_core()` 做 3 次 warmup；
 - 捕获一个只包含 **一步** 的 CUDA Graph（含 encoder、各层、pool、decoder、
