@@ -401,17 +401,20 @@ class QuantS4DRecurrentKernel(nn.Module):
         if self._state is not None:
             self._state = self._state[keep]
 
-    def forward_step(self, u_t):
+    def forward_step(self, u_t, state=None):
         """单步递推：u_t (B, H) -> y_t (B, H)（仅 C 路读出）。
 
         与整段 forward 的循环体逐步等价：
             x = A·x + B·u_t -> clip -> Q_h -> y = 2·Re(Σ C·x)
         D 跳连、qGELU、Conv1x1/GLU 由 `QuantS4DLayer.forward_step` 完成。
 
+        `state` 传入时用外部固定 buffer 原地更新（batch=1 CUDA Graph 用）；
+        不传时保持原有语义：内部 `self._state` 指向新张量。
+
         注意：`segment_bits` 依赖 token 位置，逐步推理无法在不传位置的情况下
         选位宽，因此流式模式明确不支持（会抛 RuntimeError）。
         """
-        if self._state is None:
+        if state is None and self._state is None:
             raise RuntimeError(
                 "state 未初始化：请先调用 reset_state(batch_size, device)"
             )
@@ -421,11 +424,16 @@ class QuantS4DRecurrentKernel(nn.Module):
                 "请使用整段 forward 或去掉 segment_bits"
             )
         A_bar, B_bar, C = self.quantized_params()
-        x = A_bar.unsqueeze(0) * self._state + B_bar.unsqueeze(0) * u_t.unsqueeze(-1)
+        st = self._state if state is None else state
+        x = A_bar.unsqueeze(0) * st + B_bar.unsqueeze(0) * u_t.unsqueeze(-1)
         x = clip_state(x, self.cfg.state_clip)
         if self.cfg.quantize_state and self._active(self.q_state):
             x = self.q_state.forward_complex(x)
-        self._state = x
+        if state is None:
+            self._state = x
+        else:
+            # CUDA Graph 友好：写回固定 buffer，避免每步重新绑定 Python 属性
+            state.copy_(x)
         return 2.0 * (C.unsqueeze(0) * x).sum(dim=-1).real
 
     def quantize_step_activation(self, y: torch.Tensor, kind: str) -> torch.Tensor:

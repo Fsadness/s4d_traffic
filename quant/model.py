@@ -88,14 +88,15 @@ class QuantS4DLayer(nn.Module):
             u, self.D, self.dropout, self.activation, self.output_linear, self.transposed
         )
 
-    def forward_step(self, u):
+    def forward_step(self, u, state=None):
         """单步前向：u (B, H) -> (B, H)。
 
         与 `kernel.forward` 的循环体 + 后续算子逐步等价：
             递推(C 路) -> D 跳连 -> qGELU -> 激活量化 -> Conv1x1 -> 量化 -> GLU -> 量化
         流式/提前退出使用；需要先 `kernel.reset_state()`。
+        `state` 传入时用于 batch=1 CUDA Graph 的固定 buffer 原地更新。
         """
-        y = self.kernel.forward_step(u)                     # (B, H)
+        y = self.kernel.forward_step(u, state=state)        # (B, H)
         D_q = self.kernel.quantized_D(self.D)               # (H,)
         y = y + u * D_q.unsqueeze(0)
         y = self.activation(y)
@@ -207,11 +208,13 @@ class QuantS4DBackbone(nn.Module):
         for layer in self.s4_layers:
             layer.kernel.select_active(keep)
 
-    def forward_step(self, x_t: torch.Tensor) -> torch.Tensor:
+    def forward_step(self, x_t: torch.Tensor, states=None) -> torch.Tensor:
         """输入 x_t (B, d_input)，输出 (B, d_model)。
 
         与整段 forward 逐步等价：encoder -> q_in -> 每层
         [prenorm] -> 递推层单步 -> [dropout] -> 残差 -> [postnorm] -> q_block。
+        `states` 为每层固定状态 buffer 的列表（batch=1 CUDA Graph 用）；
+        为空时保持原有行为。
         """
         if getattr(self.cfg, "segment_bits", None):
             raise RuntimeError(
@@ -221,14 +224,15 @@ class QuantS4DBackbone(nn.Module):
         if self.cfg.quantize_activations and self._active(self.q_in):
             x = self.q_in(x)
 
-        for layer, norm, dropout, q_block in zip(
+        for i, (layer, norm, dropout, q_block) in enumerate(zip(
             self.s4_layers, self.norms, self.dropouts, self.q_blocks
-        ):
+        )):
             z = x
             if self.prenorm:
                 z = norm(z)
 
-            z = layer.forward_step(z)                          # (B, H)
+            state = None if states is None else states[i]
+            z = layer.forward_step(z, state=state)             # (B, H)
 
             if self.training:
                 z = dropout(z.unsqueeze(-1)).squeeze(-1)
