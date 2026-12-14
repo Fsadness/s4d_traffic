@@ -157,10 +157,20 @@ class FastBucketExitModel:
                     m._step_core(apply_policy=False, x=x_chunk[:, j], mask=False,
                                  logits_out=logits_buf, step_index=j)
             if self.family != "none":
-                # 只更新 prev_pred/count（此时 t<t_min，正常不会停）；stable 策略需要。
-                out = plan_chunk(logits_buf[:B, :gate], 0, L, self.family,
-                                 self.policy_params, state)
-                state = {"count": out["count"], "prev_pred": out["prev_pred"]}
+                # 前缀 t < t_min：count 必为 0；stable 策略只需上一步 pred。
+                stable = bool(self.policy_params.get(
+                    "require_stable_pred",
+                    self.policy_params.get("stable", False)))
+                if stable:
+                    probs = torch.softmax(logits_buf[:B, gate - 1].float(),
+                                          dim=-1)
+                    prev_pred = probs.argmax(dim=-1).long()
+                else:
+                    prev_pred = torch.full((B,), -1, dtype=torch.long,
+                                           device=self.device)
+                state = {"count": torch.zeros(B, dtype=torch.long,
+                                              device=self.device),
+                         "prev_pred": prev_pred}
             t_start = gate
 
         for t0 in range(t_start, L, T):

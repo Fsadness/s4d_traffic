@@ -351,7 +351,7 @@ def main():
             if ck not in source:
                 continue
             for ds in ("CIC", "AND"):
-                if args.only and args.only not in f"{ck}-{ds}":
+                if args.only and args.only not in f"{ck}-{ds}-pixel":
                     continue
                 if ds not in source[ck]:
                     continue

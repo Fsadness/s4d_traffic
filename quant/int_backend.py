@@ -498,9 +498,17 @@ class ChunkGraphEarlyExit:
                 states_act[i][1].copy_(states_out[i][1][:B])
             pool_act = pool_out[:B].clone()
             if adaptive:
-                # 只更新 prev_pred/count；此时 t < t_min，正常不会停。
-                out = plan_chunk(logits_pre[:, :gl], 0, L, family, params, state)
-                state = {"count": out["count"], "prev_pred": out["prev_pred"]}
+                # 前缀 t < t_min：count 必为 0；stable 策略只需上一步 pred。
+                stable = bool(params.get("require_stable_pred",
+                                         params.get("stable", False)))
+                if stable:
+                    probs = torch.softmax(logits_pre[:, gl - 1].float(), dim=-1)
+                    prev_pred = probs.argmax(dim=-1).long()
+                else:
+                    prev_pred = torch.full((B,), -1, dtype=torch.long,
+                                           device=dev)
+                state = {"count": torch.zeros(B, dtype=torch.long, device=dev),
+                         "prev_pred": prev_pred}
             t_start = gl
 
         for t0 in range(t_start, L, chunk):
