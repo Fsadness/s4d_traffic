@@ -108,9 +108,10 @@ class FastS4DExitModel(GraphStepper):
     # ------------------------------------------------------------------
     # core step
     # ------------------------------------------------------------------
-    def _step_core(self, apply_policy=True):
+    def _step_core(self, apply_policy=True, x=None):
         B = self.batch_size
-        u = F.linear(self._x_buf, self.encoder_w, self.encoder_b)  # (B,H)
+        inp = self._x_buf if x is None else x
+        u = F.linear(inp, self.encoder_w, self.encoder_b)  # (B,H)
         active = ~self.policy.stopped                               # (B,)
         for state, layer in zip(self._states, self.layers):
             u_in = u

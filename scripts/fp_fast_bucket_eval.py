@@ -108,7 +108,7 @@ def run_model(model, batches, labels, warmup=1):
 
 
 @torch.no_grad()
-def parity_check(payload, policy, batches, device):
+def parity_check(payload, policy, batches, device, chunk_size=32):
     """B=8 bucket 结果 vs 逐样本 B=1 fast 结果（数值/步数一致）。"""
     if not batches:
         return None
@@ -117,7 +117,7 @@ def parity_check(payload, policy, batches, device):
                           batch_size=1)
     bucket = FastBucketExitModel(payload, device=device,
                                  buckets=(1, 2, 4, 8, 16, 32),
-                                 sync_every=1)
+                                 chunk_size=chunk_size)
     finals, stops = [], []
     for i in range(x.shape[0]):
         f, info = x1.predict(x[i:i + 1])
@@ -139,7 +139,7 @@ def main():
     ap.add_argument("--fast-out", default=None)
     ap.add_argument("--batch-sizes", default="1,8,32")
     ap.add_argument("--latency-samples", type=int, default=512)
-    ap.add_argument("--sync-every", type=int, default=8)
+    ap.add_argument("--chunk-size", type=int, default=32)
     ap.add_argument("--buckets", default="1,2,4,8,16,32")
     ap.add_argument("--tau", type=float, default=None)
     ap.add_argument("--patience", type=int, default=None)
@@ -162,16 +162,17 @@ def main():
     payload_none, payload_exit = make_payloads(payload, policy)
     buckets = sorted(int(b) for b in args.buckets.split(","))
     res = {"dataset": args.dataset, "exp": exp, "policy": policy,
-           "sync_every": args.sync_every, "buckets": buckets,
+           "chunk_size": args.chunk_size, "buckets": buckets,
            "latency_samples": args.latency_samples, "modes": {}}
     print(json.dumps({"dataset": args.dataset, "policy": policy,
                       "L": int(payload["config"]["seq_len"]),
-                      "sync_every": args.sync_every}, ensure_ascii=False),
+                      "chunk_size": args.chunk_size}, ensure_ascii=False),
           flush=True)
 
     # parity (B=8 vs per-sample B=1)
     pbatches, _ = load_batches(cfg, args.data_dir, 8, min(8, args.latency_samples))
-    parity = parity_check(payload_exit, policy, pbatches, args.device)
+    parity = parity_check(payload_exit, policy, pbatches, args.device,
+                          chunk_size=args.chunk_size)
     res["parity"] = parity
     print(json.dumps({"parity": parity}, ensure_ascii=False), flush=True)
 
@@ -182,19 +183,19 @@ def main():
         row = {}
         # batch no early exit
         m = FastBucketExitModel(payload_none, device=args.device,
-                                buckets=(B,), sync_every=args.sync_every)
+                                buckets=(B,), chunk_size=args.chunk_size)
         r = run_model(m, batches, labels)
         row["batch_noexit"] = {k: v for k, v in r.items()
                                if k not in ("pred", "steps")}
         # fixed-batch early exit (no bucket switching)
         m = FastBucketExitModel(payload_exit, device=args.device,
-                                buckets=(B,), sync_every=args.sync_every)
+                                buckets=(B,), chunk_size=args.chunk_size)
         r = run_model(m, batches, labels)
         row["batch_exit"] = {k: v for k, v in r.items()
                              if k not in ("pred", "steps")}
         # active-batch bucket graph
         m = FastBucketExitModel(payload_exit, device=args.device,
-                                buckets=buckets, sync_every=args.sync_every)
+                                buckets=buckets, chunk_size=args.chunk_size)
         r = run_model(m, batches, labels)
         row["bucket_exit"] = {k: v for k, v in r.items()
                               if k not in ("pred", "steps")}
@@ -205,7 +206,7 @@ def main():
         fb, fl = load_batches(cfg, args.data_dir, 32, None)
         fb = [(x.to(args.device), y) for x, y in fb]
         m = FastBucketExitModel(payload_exit, device=args.device,
-                                buckets=buckets, sync_every=args.sync_every)
+                                buckets=buckets, chunk_size=args.chunk_size)
         r = run_model(m, fb, fl)
         res["full_eval_b32"] = {k: v for k, v in r.items()
                                 if k not in ("pred", "steps")}
