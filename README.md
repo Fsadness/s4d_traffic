@@ -475,6 +475,20 @@ python scripts/quant/int_kernel_eval.py --source <exp> --quant-ckpt <quant_best.
 
 详见 [docs/int_kernel_b01.md](docs/int_kernel_b01.md)。
 
+### Phase B2：B0/B1 接入整模型
+
+`CudaRecurrenceBackend` 把每层 SSM 递推替换为 B0/B1 kernel（层尾仍 PyTorch）；
+支持 `--clip`（int8 kernel per-head clip，0=关闭）。CIC packet 全量 test：
+**int8 vs fake +0.41pp（QAT）/+0.31pp（PTQ）**；B=32 整模型 **int8/FP = 1.04×**
+（QAT）/1.13×（PTQ），相对 fake CUDA Graph 约 12.6×。
+
+```bash
+python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
+    --data-dir <data> --split test --batch-sizes 1,8,32 --device cuda
+```
+
+详见 [docs/b2_full_model.md](docs/b2_full_model.md)。
+
 ---
 
 ## 量化（可选）
@@ -563,6 +577,8 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/quant_fast_exit.md  # fake-quant batch=1 fast 说明
 ├── docs/batch_graph.md      # batch CUDA Graph（no early exit）说明
 ├── docs/true_quant.md       # INT8 true-quant 推理（Phase A）说明
+├── docs/int_kernel_b01.md   # Phase B B0/B1 persistent kernel
+├── docs/b2_full_model.md    # Phase B2 整模型接入
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序

@@ -111,8 +111,9 @@ F=22 相对 Phase A 的 Q28 只引入 ≤0.5pp 变化；B1 kernel 与同 F 参�
 ## 6. 限制与下一步
 
 - 本轮仅 kernel 级；**未接入整模型 forward / CUDA Graph / early exit**；
-- int8 kernel 中 clip ±50 未显式实现（本模型状态范围远小于 ±50，饱和覆盖；若
-  `50/s_h` 小于状态码范围需加回 clamp）；
+- int8 kernel 已支持可选 clip(±c)：`clip` 被换算为逐 head accumulator 阈值
+  （`--clip` / backend.clip；0=关闭；默认 50 时本模型不触发；实测 `--clip 0.01`
+  可生效且与参考 0.0 误差）；
 - `NH ≤ 32`（当前模型 N=64）；`segment_bits` 不支持；
 - 下一步 B2：把 B0/B1 kernel 接入 `QuantS4DClassification`（层间 tail 仍 PyTorch），
   测全模型时延/精度；B3：chunked kernel + CUDA Graph + early-exit/bucket。
