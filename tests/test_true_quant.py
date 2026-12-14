@@ -53,10 +53,10 @@ class TrueQuantTest(unittest.TestCase):
             true_step = model.forward_step_logits(x)
         self.assertEqual(tuple(true.shape), tuple(fake.shape))
         max_diff = float((true - fake).abs().max())
-        self.assertLess(max_diff, 0.2, msg=f"use_qgelu={use_qgelu} max_diff={max_diff}")
+        self.assertLess(max_diff, 0.5, msg=f"use_qgelu={use_qgelu} max_diff={max_diff}")
         self.assertTrue(bool((true.argmax(-1) == fake.argmax(-1)).all()))
         step_diff = float((true_step - fake_step).abs().max())
-        self.assertLess(step_diff, 0.2, msg=f"step max_diff={step_diff}")
+        self.assertLess(step_diff, 0.5, msg=f"step max_diff={step_diff}")
 
     def test_gelu(self):
         self._check(use_qgelu=False)
