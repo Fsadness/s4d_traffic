@@ -140,7 +140,7 @@ __global__ void layer_int8_kernel(
     int yv = valid ? (cr_c * hr - ci_c * hi) : 0;
     for (int off = 16; off > 0; off >>= 1)
       yv += __shfl_down_sync(0xffffffffu, yv, off);
-    if (lane == 0) out[base + t] = 2.f * (float)yv * sy[h];
+    if (lane == 0) out[base + t] = (float)yv * sy[h];
   }
 }
 
@@ -197,7 +197,7 @@ __global__ void layer_int8_opt_kernel(
     int yv = valid ? (c_r * hr - c_i * hi) : 0;
     for (int off = 16; off > 0; off >>= 1)
       yv += __shfl_down_sync(0xffffffffu, yv, off);
-    if (lane == 0) out[base + t] = 2.f * (float)yv * sy[h];
+    if (lane == 0) out[base + t] = (float)yv * sy[h];
   }
 }
 

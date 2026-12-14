@@ -195,7 +195,7 @@ def ref_int8(u_code, p, F, clip_code=None):
         qi = torch.clamp(qi + z, int(p["qmin"][0]), int(p["qmax"][0]))
         xr = qr - z
         xi = qi - z
-        y = 2.0 * (cr.unsqueeze(0) * xr - ci.unsqueeze(0) * xi).sum(-1).float() * p["sy"].view(1, -1)
+        y = (cr.unsqueeze(0) * xr - ci.unsqueeze(0) * xi).sum(-1).float() * p["sy"].view(1, -1)
         outs.append(y)
     return torch.stack(outs, dim=-1)
 
