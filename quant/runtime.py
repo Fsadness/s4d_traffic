@@ -5,7 +5,8 @@
     QuantExitModel(model, policy, meta, device)
         .predict(x, mode="ragged"|"dense")
         .predict_dense(x)
-        .evaluate(loader, split=...)
+        .evaluate(loader, split=...)        # 部署口径：逐步 streaming
+        .evaluate_trace(loader, split=...)  # 旧口径：prefix-logit 离线回放
 
 区别只在模型是量化模型（fake-quant 权重/状态/激活 + 静态校准），而策略对象
 直接复用 `policies/`（策略只依赖 logits，与量化无关）。
@@ -40,6 +41,7 @@ ensure_repo_path()
 from engine.metrics import compute_metrics  # noqa: E402
 from early_exit.config import policy_from_params  # noqa: E402
 from policies import build_exit_policy  # noqa: E402
+from policies.conf_step_exit import simulate_exit_fast  # noqa: E402
 
 from .model import load_quant_checkpoint  # noqa: E402
 
@@ -206,11 +208,95 @@ class QuantExitModel:
             "per_class": result["per_class"],
             "streaming": streaming,
             "quant_config": self.meta.get("quant_config"),
+            "mode": "streaming",
         }
 
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
             with open(os.path.join(out_dir, f"quant_exit_{split}.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+        return payload
+
+    @torch.no_grad()
+    def evaluate_trace(self, loader, split="test", out_dir=None):
+        """离线 trace replay 口径：与修改前的 `exit_v3/quant_exit_20261212` 一致。
+
+        流程：`forward_prefix_logits` 生成 (B,L,d_output) 轨迹 → 逐位置
+        conf/margin/pred → `simulate_exit_fast` 回放策略。它与默认 streaming
+        `evaluate` 的区别是：
+        - 轨迹来自整段 forward 的 prefix mean（cumsum），不是逐步累积；
+        - 因此能在新代码里**精确复现旧评估**（同 TF32 设置下逐行一致），
+          而 streaming 是部署路径，存在 ~1e-6 的累积顺序差异 + 量化边界放大。
+
+        适合：复现论文/旧报告表格、对比“离线轨迹 vs 在线递推”的差距。
+        """
+        use_cuda = str(self.device).startswith("cuda")
+        conf_l, margin_l, pred_l, corr_l = [], [], [], []
+        n_samples = 0
+        t0 = time.perf_counter()
+        for inputs, targets in loader:
+            inputs = inputs.to(self.device, non_blocking=True)
+            targets = targets.to(self.device, non_blocking=True)
+            logits = self.model.forward_prefix_logits(inputs)
+            probs = torch.softmax(logits, dim=-1)
+            conf, pred = probs.max(dim=-1)
+            top2 = probs.topk(2, dim=-1).values
+            margin = top2[..., 0] - top2[..., 1]
+            correct = pred.eq(targets.unsqueeze(1))
+            conf_l.append(conf.cpu())
+            margin_l.append(margin.cpu())
+            pred_l.append(pred.cpu())
+            corr_l.append(correct.cpu())
+            n_samples += int(inputs.size(0))
+        if use_cuda:
+            torch.cuda.synchronize()
+        prefix_dt = time.perf_counter() - t0
+
+        conf = torch.cat(conf_l).to(self.device)
+        margin = torch.cat(margin_l).to(self.device)
+        pred = torch.cat(pred_l).to(self.device)
+        correct = torch.cat(corr_l).to(self.device)
+        L = int(conf.size(1))
+
+        if hasattr(self.policy, "step"):
+            exits, _ = simulate_exit_fast(self.policy, conf, margin, pred, L)
+        else:
+            exits = torch.full((conf.size(0),), L, dtype=torch.long,
+                               device=self.device)
+        idx = (exits - 1).clamp(0, L - 1)
+        ar = torch.arange(exits.numel(), device=self.device)
+        ok = correct[ar, idx]
+        full_acc = float(correct[:, -1].float().mean() * 100.0)
+        exit_acc = float(ok.float().mean() * 100.0)
+        steps = exits.float().cpu().numpy()
+
+        streaming = {
+            "split": split,
+            "policy": self.policy.describe() if self.policy is not None else "none",
+            "total_steps": L,
+            "avg_steps": round(float(np.mean(steps)), 3),
+            "p50_steps": round(float(np.percentile(steps, 50)), 3),
+            "p90_steps": round(float(np.percentile(steps, 90)), 3),
+            "p95_steps": round(float(np.percentile(steps, 95)), 3),
+            "p99_steps": round(float(np.percentile(steps, 99)), 3),
+            "work_pct": round(100.0 * float(np.mean(steps)) / max(L, 1), 3),
+            "early_exit_ratio": round(float((steps < L).mean()) * 100.0, 3),
+            "full_acc": round(full_acc, 4),
+            "exit_acc": round(exit_acc, 4),
+            "delta_acc": round(full_acc - exit_acc, 4),
+            # trace replay 的“延迟”只是轨迹生成耗时，不与 streaming 延迟混用
+            "latency_ms_per_sample": round(prefix_dt / max(n_samples, 1) * 1000.0, 4),
+        }
+        payload = {
+            "overall": {"accuracy": exit_acc},
+            "streaming": streaming,
+            "quant_config": self.meta.get("quant_config"),
+            "mode": "trace_replay",
+        }
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, f"quant_exit_trace_{split}.json"), "w",
                       encoding="utf-8") as f:
                 json.dump(payload, f, indent=2, ensure_ascii=False)
         return payload

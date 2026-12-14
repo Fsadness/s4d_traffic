@@ -119,6 +119,38 @@ python scripts/quant/quant_exit_eval.py \
   置信度分布会有偏移；建议用 `deterministic_quant_inference()` 统一，或直接用
   `QuantExitModel.evaluate` 的 streaming 轨迹标定。
 
+### 3.2 与修改前离线评估（`exit_v3/quant_exit_20261212`）的一致性
+
+修改前的评估流程是：`forward_prefix_logits` 导出轨迹 → `simulate_exit_fast`
+离线回放 → `exit_grid.csv`。新实现提供了两种对等入口：
+
+| 入口 | 轨迹来源 | 与旧结果的关系 |
+|---|---|---|
+| `QuantExitModel.evaluate_trace()` / `--trace-replay` | `forward_prefix_logits` + 离线回放 | **同口径，逐行一致** |
+| `QuantExitModel.evaluate()` / 默认 CLI | 逐步 streaming（`forward_step`） | 部署路径，与旧离线结果有小幅差异 |
+
+实测（CICIoT2022 / packet / QAT-w4a6，全量 test n=1951，conf-static@ε=0.5，
+tau=0.999、patience=2、rho_min=0.2）：
+
+| 口径 | full_acc | exit_acc | Δacc | mean steps | work |
+|---|---:|---:|---:|---:|---:|
+| 修改前旧评估（trace replay） | 94.26 | 93.80 | 0.461 | 163.3 | 51.02% |
+| 新代码 `evaluate_trace`（TF32 默认） | **94.26** | **93.80** | **0.461** | **163.3** | **51.02%** |
+| 新代码 streaming（TF32 默认） | 94.00 | 93.54 | 0.461 | 166.3 | 51.98% |
+| 新代码 streaming（TF32 off） | 94.00 | 93.54 | 0.461 | 166.3 | 51.98% |
+
+结论：
+
+1. **模型/forward 代码与修改前完全一致**：新 `forward_prefix_logits` 复现旧轨迹
+   逐比特一致（pred 一致率 100%、max|Δconf|=0、full_acc 94.26%）。
+2. **新 streaming 路径与旧离线 replay 不是逐比特一致，但量级一致**：Δacc 完全相同
+   （0.461pp），绝对 acc 差 0.26pp、平均步数差 +3（work 差 +0.96pp）。原因：
+   - 整段 conv1x1 与逐步 conv1x1 在 cudnn TF32 下形状不同（见 3.1）；
+   - 即使用 TF32 off，prefix mean 用 `cumsum`、streaming 用逐步累加，浮点顺序不同，
+     再被 6-bit 激活量化放大，导致少量样本的置信度/退出步变化。
+3. 因此：**复现旧表用 `--trace-replay`；部署/标定策略用 streaming（或两种都跑并报告差值）**，
+   不要交叉引用两者的绝对精度。旧评估结果本身仍然有效，只是它描述的是离线轨迹口径。
+
 ## 4. 限制
 
 1. **不支持 `segment_bits`**：按 token 位置分段位宽依赖位置，流式逐步推理无法在不

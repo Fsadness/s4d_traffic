@@ -62,6 +62,9 @@ def parse_args():
     parser.add_argument("--deterministic", action="store_true",
                         help="关闭 cudnn/matmul TF32，使 full 与 streaming 逐比特对齐"
                              "（复现既有默认 TF32 口径时不要加）")
+    parser.add_argument("--trace-replay", action="store_true",
+                        help="用 forward_prefix_logits + 离线策略回放（与修改前 "
+                             "exit_v3/quant_exit_20261212 同口径）；默认走 streaming")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 路径（目录形式时写入 quant_exit_<split>.json）")
@@ -97,11 +100,15 @@ def main():
         if out_dir is None:
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with deterministic_quant_inference(args.deterministic):
-        payload = model.evaluate(loader, split=args.split,
-                                 sync_every=args.sync_every, out_dir=out_dir)
+        if args.trace_replay:
+            payload = model.evaluate_trace(loader, split=args.split, out_dir=out_dir)
+        else:
+            payload = model.evaluate(loader, split=args.split,
+                                     sync_every=args.sync_every, out_dir=out_dir)
 
     s = payload["streaming"]
     print("\n" + "=" * 96)
+    print(f"mode={payload.get('mode', 'streaming')}")
     print(f"full_acc={s['full_acc']:.2f}%  exit_acc={s['exit_acc']:.2f}%  "
           f"delta={s['delta_acc']:+.2f}pp")
     print(f"steps: avg={s['avg_steps']:.1f} p50={s['p50_steps']:.1f} "
