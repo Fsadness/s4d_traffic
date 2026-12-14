@@ -232,6 +232,24 @@ class QuantStreamingTest(unittest.TestCase):
         for key in ("p50_steps", "p95_steps", "work_pct", "latency_ms_per_sample"):
             self.assertIn(key, s)
 
+    def test_runtime_evaluate_trace_smoke(self):
+        """离线 trace-replay 口径：none 策略下应跑满 L，且 mode 标记正确。"""
+        from torch.utils.data import DataLoader, TensorDataset
+
+        model = _make_model()
+        model.enable_streaming(early_stop_strategy=None, debug=True)
+        wrapper = QuantExitModel(model, policy=None, meta={}, device="cpu")
+
+        x = _x(batch=6)
+        y = torch.randint(0, D_OUTPUT, (6,))
+        loader = DataLoader(TensorDataset(x, y), batch_size=3)
+        payload = wrapper.evaluate_trace(loader, split="test")
+
+        self.assertEqual(payload["mode"], "trace_replay")
+        s = payload["streaming"]
+        self.assertAlmostEqual(s["avg_steps"], LENGTH, places=6)
+        self.assertAlmostEqual(s["exit_acc"], s["full_acc"], places=4)
+
 
 @unittest.skipUnless(
     os.environ.get("QUANT_EXIT_INTEGRATION_EXP")

@@ -139,6 +139,11 @@ tau=0.999、patience=2、rho_min=0.2）：
 | 新代码 streaming（TF32 默认） | 94.00 | 93.54 | 0.461 | 166.3 | 51.98% |
 | 新代码 streaming（TF32 off） | 94.00 | 93.54 | 0.461 | 166.3 | 51.98% |
 
+> 旧 `dump_split` 把 conf/margin 落盘为 **fp16**；`evaluate_trace` 默认
+> `fp16_trace=True` 与之对齐（CLI 可用 `--trace-fp32` 关闭）。
+> 若不做 fp16 舍入，同参数下平均步数会变成 166.4（vs 旧 163.3）——
+> 这是“CLI 首次 trace-replay 与旧行差 3 步”的原因，而不是模型/策略差异。
+
 结论：
 
 1. **模型/forward 代码与修改前完全一致**：新 `forward_prefix_logits` 复现旧轨迹
