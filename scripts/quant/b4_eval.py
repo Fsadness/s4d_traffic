@@ -14,6 +14,7 @@
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
@@ -102,6 +103,8 @@ def main():
                     default='{"tau":0.999,"patience":2,"rho_min":0.2,"rho_max":1.0}')
     ap.add_argument("--clip", type=float, default=None)
     ap.add_argument("--fixed-point-bits", type=int, default=0)
+    ap.add_argument("--gate-len", type=int, default=-1,
+                    help="-1=按 policy rho_min 自动取 t_min-1；0=不分 prefix")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -120,6 +123,14 @@ def main():
         max_samples=(args.max_samples or None), seed=0)
     batches = [(x.to(device), y) for x, y in loader]
     L = int(batches[0][0].shape[1])
+    gate_len = args.gate_len
+    if gate_len < 0:
+        if args.policy_family == "conf-static":
+            t_min = max(1, int(math.ceil(
+                float(policy_params.get("rho_min", 0.1)) * L)))
+            gate_len = max(0, t_min - 1)
+        else:
+            gate_len = 0
     with torch.no_grad():
         fp, y = [], []
         for x, yy in batches:
@@ -130,6 +141,7 @@ def main():
            "n": int(y.numel()), "full_acc": round(full_acc, 4),
            "chunk_size": args.chunk_size, "policy": args.policy_family,
            "policy_params": policy_params, "buckets": buckets, "modes": {}}
+    res["gate_len"] = gate_len
     print(f"[data] n={y.numel()} L={L} fake_full_acc={full_acc:.2f}%", flush=True)
     for mode in modes:
         be = ChunkedRecurrenceBackend(
@@ -145,7 +157,8 @@ def main():
                           **row["eager"]}, ensure_ascii=False), flush=True)
         # bucket graph
         t_cap = time.perf_counter()
-        ge = ChunkGraphEarlyExit(be, buckets=buckets, warmup=2)
+        ge = ChunkGraphEarlyExit(be, buckets=buckets, warmup=2,
+                                 gate_len=gate_len)
         row["graph_capture_s"] = round(time.perf_counter() - t_cap, 3)
         row["graph_errors"] = {str(k): v for k, v in
                                ge.recs.items() if v.get("error")}

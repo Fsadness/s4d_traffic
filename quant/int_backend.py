@@ -354,10 +354,12 @@ class ChunkGraphEarlyExit:
     已退出样本在 chunk 边界压缩，并按 active 数选择最小可用 bucket（padding）。
     """
 
-    def __init__(self, backend, buckets=(1, 2, 4, 8, 16, 32), warmup=2):
+    def __init__(self, backend, buckets=(1, 2, 4, 8, 16, 32), warmup=2,
+                 gate_len=0):
         self.backend = backend
         self.model = backend.model
         self.chunk = int(backend.chunk_size)
+        self.gate_len = int(gate_len)
         self.buckets = sorted(int(b) for b in buckets)
         self.device = next(self.model.parameters()).device
         self.H = int(self.model.d_model)
@@ -365,28 +367,34 @@ class ChunkGraphEarlyExit:
         self.d_in = int(self.model.backbone.encoder.in_features)
         self.d_out = int(self.model.d_output)
         self.t0_buf = torch.zeros(1, dtype=torch.float32, device=self.device)
-        self.arange = torch.arange(1, self.chunk + 1, dtype=torch.float32,
-                                   device=self.device)
+        self.arange_by_T = {}
         self.recs = {}
         for B in self.buckets:
-            self.recs[B] = self._capture(B, warmup)
+            Tset = {self.chunk}
+            if self.gate_len > 0:
+                Tset.add(self.gate_len)
+            for T in sorted(Tset):
+                self.recs[(B, T)] = self._capture(B, T, warmup)
 
     def _state_shape(self):
         return (self.H, self.NH)
 
-    def _alloc(self, B):
+    def _alloc(self, B, T):
         dtype = torch.int16 if self.backend.mode == "int8" else torch.float32
-        x_buf = torch.zeros(B, self.chunk, self.d_in, device=self.device)
+        x_buf = torch.zeros(B, T, self.d_in, device=self.device)
         states = [(torch.zeros(B, self.H, self.NH, dtype=dtype, device=self.device),
                    torch.zeros(B, self.H, self.NH, dtype=dtype, device=self.device))
                   for _ in self.backend.kernels]
         pool_buf = torch.zeros(B, self.H, device=self.device)
         return x_buf, states, pool_buf
 
-    def _chunk_logits(self, x_buf, states, pool_buf):
+    def _chunk_logits(self, x_buf, states, pool_buf, T):
         feats, _ = self.backend._chunk_forward(x_buf, states, state_out=states)
         pool_all = pool_buf.unsqueeze(-1) + feats.cumsum(dim=-1)
-        denom = (self.t0_buf + self.arange).view(1, 1, self.chunk)
+        if T not in self.arange_by_T:
+            self.arange_by_T[T] = torch.arange(
+                1, T + 1, dtype=torch.float32, device=self.device)
+        denom = (self.t0_buf + self.arange_by_T[T]).view(1, 1, T)
         pooled = pool_all / denom
         if (self.model.cfg.quantize_activations
                 and self.model._active(self.model.q_head)):
@@ -395,15 +403,15 @@ class ChunkGraphEarlyExit:
         pool_buf.copy_(pool_all[..., -1])
         return logits_all
 
-    def _capture(self, B, warmup):
+    def _capture(self, B, T, warmup):
         rec = {"graph": None, "error": None, "out": None, "B": B}
         try:
-            x_buf, states, pool_buf = self._alloc(B)
+            x_buf, states, pool_buf = self._alloc(B, T)
             side = torch.cuda.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.no_grad(), torch.cuda.stream(side):
                 for _ in range(int(warmup)):
-                    self._chunk_logits(x_buf, states, pool_buf)
+                    self._chunk_logits(x_buf, states, pool_buf, T)
             torch.cuda.current_stream().wait_stream(side)
             torch.cuda.synchronize()
             for s in states:
@@ -411,7 +419,7 @@ class ChunkGraphEarlyExit:
             pool_buf.zero_()
             g = torch.cuda.CUDAGraph()
             with torch.no_grad(), torch.cuda.graph(g):
-                out = self._chunk_logits(x_buf, states, pool_buf)
+                out = self._chunk_logits(x_buf, states, pool_buf, T)
             rec.update(graph=g, out=out, x_buf=x_buf, states=states,
                        pool_buf=pool_buf)
             g.replay()
@@ -455,23 +463,51 @@ class ChunkGraphEarlyExit:
         prev_stop = torch.zeros(B, dtype=torch.bool, device=dev)
         count_vec = torch.zeros(B, dtype=torch.long, device=dev)
 
-        for t0 in range(0, L, chunk):
+        # 预热门控前（0 .. gate_len-1）不允许退出：整段一次处理，不分 chunk
+        t_start = 0
+        if self.gate_len > 0:
+            gl = min(self.gate_len, L)
+            bucket = next(b for b in self.buckets if b >= B)
+            rec = self.recs.get((bucket, gl))
+            if rec is None or rec["graph"] is None:
+                x_buf, states, pool_buf = self._alloc(B, gl)
+                x_buf[:, :gl].copy_(x[:, :gl])
+                self.t0_buf.fill_(0.0)
+                self._chunk_logits(x_buf, states, pool_buf, gl)
+                states_out, pool_out = states, pool_buf
+            else:
+                x_buf, states, pool_buf = rec["x_buf"], rec["states"], rec["pool_buf"]
+                x_buf.zero_()
+                x_buf[:B, :gl].copy_(x[:, :gl])
+                for i in range(len(states)):
+                    states[i][0].zero_(); states[i][1].zero_()
+                pool_buf.zero_()
+                self.t0_buf.fill_(0.0)
+                rec["graph"].replay()
+                states_out, pool_out = states, pool_buf
+            for i in range(len(states_act)):
+                states_act[i][0].copy_(states_out[i][0][:B])
+                states_act[i][1].copy_(states_out[i][1][:B])
+            pool_act = pool_out[:B].clone()
+            t_start = gl
+
+        for t0 in range(t_start, L, chunk):
             Ba = int(active.numel())
             if Ba == 0:
                 break
             T = min(chunk, L - t0)
             bucket = next(b for b in self.buckets if b >= Ba)
-            rec = self.recs[bucket]
+            rec = self.recs[(bucket, chunk)]
             if rec["graph"] is None:
                 # fallback：一次性分配（非图）
-                x_buf, states, pool_buf = self._alloc(Ba)
+                x_buf, states, pool_buf = self._alloc(Ba, chunk)
                 x_buf[:, :T].copy_(x[active][:, t0:t0 + T])
                 for i in range(len(states)):
                     states[i][0][:].copy_(states_act[i][0])
                     states[i][1][:].copy_(states_act[i][1])
                 pool_buf.copy_(pool_act)
                 self.t0_buf.fill_(float(t0))
-                logits_all = self._chunk_logits(x_buf, states, pool_buf)
+                logits_all = self._chunk_logits(x_buf, states, pool_buf, chunk)
                 states_out = states
                 pool_out = pool_buf
             else:
@@ -563,11 +599,18 @@ class ChunkGraphEarlyExit:
             if active.numel() == 0:
                 break
         steps = stop_step + 1
-        computed = torch.clamp(((steps + chunk - 1) // chunk) * chunk, max=L)
+        if self.gate_len > 0:
+            after = torch.clamp(steps - self.gate_len, min=0)
+            comp = self.gate_len + ((after + chunk - 1) // chunk) * chunk
+            comp = torch.minimum(comp, torch.full_like(comp, L))
+            computed = torch.where(steps <= self.gate_len, steps, comp)
+        else:
+            computed = torch.clamp(((steps + chunk - 1) // chunk) * chunk, max=L)
         return {
             "final_logits": final,
             "stop_step": stop_step,
             "steps": steps,
             "computed_steps": computed,
-            "graph_errors": {b: r["error"] for b, r in self.recs.items()},
+            "graph_errors": {f"{b}@{t}": r["error"]
+                             for (b, t), r in self.recs.items() if r["error"]},
         }
