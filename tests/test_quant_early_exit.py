@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
 import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -249,6 +250,65 @@ class QuantStreamingTest(unittest.TestCase):
         s = payload["streaming"]
         self.assertAlmostEqual(s["avg_steps"], LENGTH, places=6)
         self.assertAlmostEqual(s["exit_acc"], s["full_acc"], places=4)
+
+    @staticmethod
+    def _step_curve(model, x, y):
+        with torch.no_grad():
+            logits = model.forward_prefix_logits(x)
+        pred = logits.argmax(-1)
+        return (pred.eq(y.unsqueeze(1)).float().mean(0) * 100).numpy()
+
+    def test_evaluate_trunc_fixed(self):
+        from torch.utils.data import DataLoader, TensorDataset
+
+        model = _make_model()
+        model.enable_streaming(early_stop_strategy=None, debug=True)
+        wrapper = QuantExitModel(model, policy=None, meta={}, device="cpu")
+        x = _x(batch=6)
+        y = torch.randint(0, D_OUTPUT, (6,))
+        loader = DataLoader(TensorDataset(x, y), batch_size=3)
+
+        curve = self._step_curve(model, x, y)
+        T = 5
+        payload = wrapper.evaluate_trunc(loader, steps=T, mode="trace")
+        r = payload["trunc"]
+        self.assertEqual(r["steps"], T)
+        self.assertAlmostEqual(r["trunc_acc"], float(curve[T - 1]), places=3)
+        self.assertAlmostEqual(r["full_acc"], float(curve[-1]), places=3)
+        self.assertAlmostEqual(r["work_pct"], round(100.0 * T / LENGTH, 3), places=3)
+
+    def test_evaluate_trunc_peak(self):
+        from torch.utils.data import DataLoader, TensorDataset
+
+        model = _make_model()
+        model.enable_streaming(early_stop_strategy=None, debug=True)
+        wrapper = QuantExitModel(model, policy=None, meta={}, device="cpu")
+        xv, yv = _x(batch=8, seed=11), torch.randint(0, D_OUTPUT, (8,))
+        xt, yt = _x(batch=8, seed=12), torch.randint(0, D_OUTPUT, (8,))
+        valid_loader = DataLoader(TensorDataset(xv, yv), batch_size=4)
+        test_loader = DataLoader(TensorDataset(xt, yt), batch_size=4)
+
+        vcurve = self._step_curve(model, xv, yv)
+        tcurve = self._step_curve(model, xt, yt)
+        payload = wrapper.evaluate_trunc_peak(
+            valid_loader, test_loader, mode="trace", grid="all"
+        )
+        r = payload["trunc_peak"]
+        T_expected = int(vcurve.argmax()) + 1
+        self.assertEqual(r["T_star"], T_expected)
+        self.assertAlmostEqual(r["test_acc_at_Tstar"], float(tcurve[T_expected - 1]), places=3)
+        self.assertAlmostEqual(r["full_test"], float(tcurve[-1]), places=3)
+        self.assertAlmostEqual(r["delta_acc"],
+                               round(float(tcurve[-1] - tcurve[T_expected - 1]), 4),
+                               places=3)
+
+        payload2 = wrapper.evaluate_trunc_peak(
+            valid_loader, test_loader, mode="trace", grid="frac1pct"
+        )
+        T2 = payload2["trunc_peak"]["T_star"]
+        candidates = QuantExitModel._trunc_grid(LENGTH, "frac1pct")
+        best = candidates[int(vcurve[np.asarray(candidates) - 1].argmax())]
+        self.assertEqual(T2, best)
 
 
 @unittest.skipUnless(
