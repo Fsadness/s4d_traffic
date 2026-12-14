@@ -431,10 +431,19 @@ class ChunkGraphEarlyExit:
         if chunk != self.chunk:
             raise ValueError("ChunkGraphEarlyExit 的 chunk 必须与捕获时一致")
         policy = None
+        vec_conf = False
+        tau = patience = t_min = t_max = None
         if family not in (None, "none"):
             policy = policy_from_params(family, params or {})
             if hasattr(policy, "reset"):
                 policy.reset(B, L, dev)
+            if (family == "conf-static"
+                    and not getattr(policy, "require_stable_pred", False)):
+                vec_conf = True
+                tau = float(policy.tau)
+                patience = int(policy.patience)
+                t_min = max(1, int(math.ceil(float(policy.rho_min) * L)))
+                t_max = max(t_min, int(math.ceil(float(policy.rho_max) * L)))
         active = torch.arange(B, device=dev)
         dtype = torch.int16 if self.backend.mode == "int8" else torch.float32
         states_act = [(torch.zeros(B, self.H, self.NH, dtype=dtype, device=dev),
@@ -444,6 +453,7 @@ class ChunkGraphEarlyExit:
         final = torch.zeros(B, self.d_out, device=dev)
         stop_step = torch.full((B,), -1, dtype=torch.long, device=dev)
         prev_stop = torch.zeros(B, dtype=torch.bool, device=dev)
+        count_vec = torch.zeros(B, dtype=torch.long, device=dev)
 
         for t0 in range(0, L, chunk):
             Ba = int(active.numel())
@@ -480,37 +490,76 @@ class ChunkGraphEarlyExit:
                 states_out = states
                 pool_out = pool_buf
 
-            for j in range(T):
-                step = t0 + j
-                logits = logits_all[:, j]
-                if policy is not None:
-                    stop, _ = policy.should_stop(
-                        logits, step, L, return_info=False)
-                    newly = stop & ~prev_stop
-                    prev_stop = prev_stop | stop
+            if vec_conf:
+                logits_t = logits_all[:, :T]
+                steps_t = torch.arange(t0 + 1, t0 + T + 1, device=dev)
+                probs = torch.softmax(logits_t, dim=-1)
+                conf = probs.max(dim=-1).values
+                mature = (steps_t >= t_min).view(1, T)
+                hit = (conf >= tau) & mature
+                fail = (~hit).to(torch.int32)
+                idxs = torch.arange(1, T + 1, device=dev).view(1, T)
+                last_fail = torch.cummax(fail * idxs, dim=1).values
+                run = idxs - last_fail + torch.where(
+                    last_fail == 0, count_vec.view(-1, 1), 0)
+                soft = mature & (run >= patience)
+                hard = (steps_t >= t_max).view(1, T)
+                stop = soft | hard
+                any_stop = stop.any(dim=1)
+                j_stop = stop.to(torch.int64).argmax(dim=1)
+                rows = torch.arange(Ba, device=dev)[any_stop]
+                if rows.numel() > 0:
+                    final[active[rows]] = logits_t[rows, j_stop[rows]]
+                    stop_step[active[rows]] = t0 + j_stop[rows]
+                if t0 + T == L:
+                    rowsu = torch.arange(Ba, device=dev)[~any_stop]
+                    if rowsu.numel() > 0:
+                        final[active[rowsu]] = logits_t[rowsu, T - 1]
+                        stop_step[active[rowsu]] = L - 1
+                keep = ~any_stop
+                count_vec = run[:, -1]
+                for i in range(len(states_act)):
+                    states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
+                    states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
+                if not bool(keep.all()):
+                    active = active[keep]
+                    states_act = [(s[0][keep], s[1][keep]) for s in states_act]
+                    pool_act = pool_out[:Ba][keep].clone()
+                    count_vec = count_vec[keep]
                 else:
-                    newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
-                idx = active[newly]
-                final[idx] = logits[newly]
-                stop_step[idx] = step
-                if step == L - 1:
-                    un = ~prev_stop
-                    idxu = active[un]
-                    final[idxu] = logits[un]
-                    stop_step[idxu] = step
+                    pool_act = pool_out[:Ba].clone()
+            else:
+                for j in range(T):
+                    step = t0 + j
+                    logits = logits_all[:, j]
+                    if policy is not None:
+                        stop, _ = policy.should_stop(
+                            logits, step, L, return_info=False)
+                        newly = stop & ~prev_stop
+                        prev_stop = prev_stop | stop
+                    else:
+                        newly = torch.zeros(Ba, dtype=torch.bool, device=dev)
+                    idx = active[newly]
+                    final[idx] = logits[newly]
+                    stop_step[idx] = step
+                    if step == L - 1:
+                        un = ~prev_stop
+                        idxu = active[un]
+                        final[idxu] = logits[un]
+                        stop_step[idxu] = step
 
-            for i in range(len(states_act)):
-                states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
-                states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
-            pool_act = pool_out[:Ba].clone()
-            keep = ~prev_stop
-            if not bool(keep.all()):
-                active = active[keep]
-                states_act = [(s[0][keep], s[1][keep]) for s in states_act]
-                pool_act = pool_act[keep]
-                prev_stop = prev_stop[keep]
-                if policy is not None and hasattr(policy, "select_active"):
-                    policy.select_active(keep)
+                for i in range(len(states_act)):
+                    states_act[i][0][:Ba].copy_(states_out[i][0][:Ba])
+                    states_act[i][1][:Ba].copy_(states_out[i][1][:Ba])
+                pool_act = pool_out[:Ba].clone()
+                keep = ~prev_stop
+                if not bool(keep.all()):
+                    active = active[keep]
+                    states_act = [(s[0][keep], s[1][keep]) for s in states_act]
+                    pool_act = pool_act[keep]
+                    prev_stop = prev_stop[keep]
+                    if policy is not None and hasattr(policy, "select_active"):
+                        policy.select_active(keep)
             if active.numel() == 0:
                 break
         steps = stop_step + 1
