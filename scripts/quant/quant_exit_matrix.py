@@ -47,6 +47,7 @@ if ROOT not in sys.path:
 
 from quant.data import load_experiment_config, make_loader  # noqa: E402
 from quant.runtime import load_ptq_exit_model, load_quant_exit_model  # noqa: E402
+from quant.true_quant import to_true_quant  # noqa: E402
 from policies.conf_step_exit import (  # noqa: E402
     AnnealedConfidenceStepExit,
     ComboStepExit,
@@ -114,7 +115,7 @@ def tag_of(spec):
     return f"{ds}-{spec['structure']}-{spec['quant']}"
 
 
-def build_qmodel(spec, cfg, device, calib_batches=4):
+def build_qmodel(spec, cfg, device, calib_batches=4, true_quant=False):
     if spec["kind"] == "ptq":
         calib = make_loader(cfg, split="valid", batch_size=32, num_workers=0,
                             max_samples=calib_batches * 32, seed=1)
@@ -124,6 +125,8 @@ def build_qmodel(spec, cfg, device, calib_batches=4):
         )
     else:
         qm = load_quant_exit_model(spec["ckpt"], family="none", device=device)
+    if true_quant:
+        to_true_quant(qm)
     return qm
 
 
@@ -327,7 +330,7 @@ def run_model(spec, cfg, device, out_dir, args):
             return json.load(f)
 
     t0 = time.time()
-    qm = build_qmodel(spec, cfg, device)
+    qm = build_qmodel(spec, cfg, device, true_quant=args.true_quant)
     loaders = {}
     traces = {}
     tdir = os.path.join(out_dir, "traces")
@@ -590,6 +593,8 @@ def main():
     ap.add_argument("--num-workers", type=int, default=8)
     ap.add_argument("--only", default=None, help="按 tag 子串过滤")
     ap.add_argument("--force", action="store_true", help="忽略缓存重跑")
+    ap.add_argument("--true-quant", action="store_true",
+                    help="推理时切换到 INT8 true-quant（Phase A）")
     args = ap.parse_args()
 
     device = args.device if torch.cuda.is_available() else "cpu"

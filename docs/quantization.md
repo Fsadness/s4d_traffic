@@ -334,3 +334,11 @@ python scripts/quant/quant_fast_exit.py convert --source <exp> \
 ```
 
 详见 [docs/quant_fast_exit.md](quant_fast_exit.md)。
+
+### 8.2 INT8 true-quant 推理（Phase A）
+
+推理时可用 `from quant.true_quant import to_true_quant; to_true_quant(model)`
+把 SSM 递推核切到整数参考实现（A/B/state/C + Q28 requant）；PTQ/QAT 训练与
+fake 路径不变。CIC/Android × packet/compressed × 3 种量化共 12 个模型，
+true vs fake test acc 最大 |Δ|=0.31pp；GELU/qGELU、早退、CUDA Graph 均可运行。
+详见 [docs/true_quant.md](true_quant.md)。

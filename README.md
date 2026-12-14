@@ -426,6 +426,25 @@ python scripts/quant/quant_fast_exit.py bench  --fast fast.pth --split valid --m
 - 每步约 0.56 ms（FP fast 约 0.14 ms），差额来自每步状态/激活量化器；详见
   [docs/quant_fast_exit.md](docs/quant_fast_exit.md)。
 
+### INT8 true-quant 推理（Phase A）
+
+PTQ/QAT 仍用 fake quant；推理时可用 `to_true_quant(model)` 把 SSM 递推核切到
+INT8 整数参考路径（A/B/state/C + Q28 requant），支持 GELU/qGELU、早退与
+CUDA Graph：
+
+```python
+from quant.true_quant import to_true_quant
+to_true_quant(model)     # 仅推理；train() 会拒绝
+```
+
+```bash
+python scripts/quant/true_quant_eval.py --datasets cic_packet \
+    --variants ptq_a8,ptq_w4a6,qat_w4a6 --split test --device cuda
+```
+
+CIC/Android × packet/compressed × PTQ-INT8/PTQ-W4A6/QAT-W4A6 共 12 个模型，
+true vs fake test acc 最大 |Δ|=0.31pp。详见 [docs/true_quant.md](docs/true_quant.md)。
+
 ### Batch CUDA Graph（no early exit，B=8/32）
 
 `fast_exit/batch_graph.py` 对固定 `(B,L)` 的全段前向（FP conv / FP recurrent /
@@ -528,6 +547,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph 说明
 ├── docs/quant_fast_exit.md  # fake-quant batch=1 fast 说明
 ├── docs/batch_graph.md      # batch CUDA Graph（no early exit）说明
+├── docs/true_quant.md       # INT8 true-quant 推理（Phase A）说明
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
