@@ -180,7 +180,7 @@ def runtime_quant(model, mode, params, batches, device, chunk, buckets,
     }
     if labels is not None:
         pred = torch.cat(ps)
-        y = torch.cat(labels)
+        y = labels if isinstance(labels, torch.Tensor) else torch.cat(labels)
         res["runtime_exit_acc"] = round(float(pred.eq(y).float().mean() * 100), 4)
         res["runtime_mean_steps"] = round(float(torch.cat(ss).float().mean()), 3)
     return res
@@ -213,7 +213,7 @@ def runtime_fp(model, params, batches, labels=None, sync_every=8):
     }
     if labels is not None:
         pred = torch.cat(ps)
-        y = torch.cat(labels)
+        y = labels if isinstance(labels, torch.Tensor) else torch.cat(labels)
         res["runtime_exit_acc"] = round(float(pred.eq(y).float().mean() * 100), 4)
         res["runtime_mean_steps"] = round(
             float((torch.cat(ss) + 1).float().mean()), 3)
