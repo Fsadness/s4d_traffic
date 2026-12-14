@@ -50,21 +50,24 @@ def build_model(args, device):
 
 
 @torch.no_grad()
-def full_preds(model_or_fn, loader, device):
+def full_preds(model_or_fn, batches, device):
     ps, ys = [], []
-    for x, y in loader:
-        logits = model_or_fn(x.to(device, non_blocking=True))
+    for x, y in batches:
+        logits = model_or_fn(x)
         ps.append(logits.argmax(-1).cpu())
         ys.append(y)
     return torch.cat(ps), torch.cat(ys)
 
 
 @torch.no_grad()
-def run_early(model, backend, loader, device, family, params, chunk):
+def run_early(model, backend, batches, device, family, params, chunk):
+    # 预热一次（不计入），避免首个 batch 的冷启动影响时延
+    backend.forward_early(batches[0][0], family=family, params=params,
+                          chunk_size=chunk)
+    torch.cuda.synchronize()
     ps, ss, cs, ys = [], [], [], []
     t0 = time.perf_counter()
-    for x, y in loader:
-        x = x.to(device, non_blocking=True)
+    for x, y in batches:
         out = backend.forward_early(x, family=family, params=params,
                                     chunk_size=chunk)
         ps.append(out["final_logits"].argmax(-1).cpu())
@@ -136,10 +139,10 @@ def main():
             batch_size=args.early_batch_size, num_workers=4,
             max_samples=(args.max_samples or None), seed=0,
         )
-        fake_pred, y = full_preds(lambda x: model(x), loader, device)
+        batches = [(x.to(device), y) for x, y in loader]
+        fake_pred, y = full_preds(lambda x: model(x), batches, device)
         full_acc = float(fake_pred.eq(y).float().mean() * 100)
-        x0, _ = next(iter(loader))
-        L = int(x0.shape[1])
+        L = int(batches[0][0].shape[1])
         early_rows = {"n": int(y.numel()), "full_acc": round(full_acc, 4),
                       "modes": {}}
         for mode in modes:
@@ -148,7 +151,7 @@ def main():
                 fixed_point_bits=(args.fixed_point_bits or None))
             print(f"[early] {mode}: {be.describe()}", flush=True)
             pred, steps, comp, yy, dt = run_early(
-                model, be, loader, device, args.policy_family,
+                model, be, batches, device, args.policy_family,
                 policy_params, args.chunk_size)
             acc = float(pred.eq(yy).float().mean() * 100)
             row = {
