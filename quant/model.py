@@ -164,6 +164,12 @@ class QuantS4DBackbone(nn.Module):
                 )
             )
 
+        # true_quant 用：每层的输入激活量化器（layer0 用 q_in，其余用前一块 q_block）
+        for i, layer in enumerate(self.s4_layers):
+            layer.kernel.input_quantizer = (
+                self.q_in if i == 0 else self.q_blocks[i - 1]
+            )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """输入 (B, L, d_input)，输出 (B, L, d_model)。"""
         x = self.encoder(x)                    # (B, L, d_model)
@@ -304,6 +310,7 @@ class QuantS4DClassification(nn.Module):
 
         # 流式推理（顺序递推 + 提前退出）状态；与 FP 模型 `Model` 对齐
         self.streaming = bool(streaming)
+        self.true_quant = False
         self.early_stop_strategy = early_stop_strategy
         self.debug = bool(debug)
         self.record_history = bool(record_history)
@@ -355,9 +362,23 @@ class QuantS4DClassification(nn.Module):
 
     def mark_calibrated(self):
         """从 checkpoint 恢复后，把所有量化器标记为“已校准”。"""
+        self.disable_true_quant()
         for q in self.quantizers():
             q.calibrated = True
         invalidate_weight_cache(self)
+
+    def enable_true_quant(self):
+        """把已校准的 fake 量化模型转换为 INT8 true-quant 推理（inference-only）。"""
+        for layer in self.backbone.s4_layers:
+            layer.kernel.enable_true_quant()
+        self.true_quant = True
+        return self
+
+    def disable_true_quant(self):
+        self.true_quant = False
+        for layer in self.backbone.s4_layers:
+            layer.kernel.disable_true_quant()
+        return self
 
     def set_quantization(self, enabled: bool):
         """推理/训练时开量化；校准阶段关闭。"""
@@ -627,6 +648,8 @@ class QuantS4DClassification(nn.Module):
     # 权重缓存失效
     #########################
     def train(self, mode: bool = True):
+        if mode and getattr(self, "true_quant", False):
+            raise RuntimeError("true_quant 只用于推理，不能进入 train()")
         super().train(mode)
         if mode:
             # 训练时权重会更新，必须丢弃 Q(W) 缓存

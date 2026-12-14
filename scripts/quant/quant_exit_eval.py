@@ -39,6 +39,7 @@ from quant.runtime import (  # noqa: E402
     load_ptq_exit_model,
     load_quant_exit_model,
 )
+from quant.true_quant import to_true_quant  # noqa: E402
 
 
 def parse_args():
@@ -89,6 +90,8 @@ def parse_args():
                              "frac1pct=0.10..0.99（旧 quant_exit_eval 的 PTQ pixel 口径）")
     parser.add_argument("--valid-max-samples", type=int, default=0,
                         help="trunc-peak 的 valid 子集大小（0=全量）")
+    parser.add_argument("--true-quant", action="store_true",
+                        help="推理时把 SSM 递推核切换为 INT8 true-quant（Phase A）")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 路径（目录形式时写入 quant_exit_<split>.json）")
@@ -128,6 +131,8 @@ def main():
         )
     model.meta["dataset"] = getattr(cfg, "dataset", None)
     model.meta["tokenizer"] = getattr(cfg, "tokenizer", None)
+    if args.true_quant:
+        to_true_quant(model)
 
     print(f"==> dataset={cfg.dataset} tokenizer={getattr(cfg, 'tokenizer', None)} "
           f"split={args.split} n={len(loader.dataset)} policy={args.policy}")

@@ -240,6 +240,28 @@ class UniformQuantizer(nn.Module):
         dq = (q - zero_point) * scale
         return x + (dq - x).detach()   # STE：前向用 dq，反向梯度直通
 
+    @torch.no_grad()
+    def codes(self, x: torch.Tensor) -> torch.Tensor:
+        """只返回整数码（不做反量化/STE），用于 true_quant 推理。
+
+        与 `_quantize_with` 共用同一 scale/zero_point/qmin/qmax，因此
+        true 路径的离散码与 fake 路径完全一致。
+        """
+        if self.dynamic:
+            raise RuntimeError("true_quant 只支持 static 校准")
+        scale, zero_point = self._broadcast(self.scale, self.zero_point, x)
+        q = torch.clamp(
+            torch.round(x / scale) + zero_point,
+            float(self.qmin),
+            float(self.qmax),
+        )
+        return q.to(torch.int16)
+
+    @torch.no_grad()
+    def codes_complex(self, x: torch.Tensor):
+        """复数张量按实/虚部分别取整数码（共用同一 scale/zp）。"""
+        return self.codes(x.real), self.codes(x.imag)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """实数张量伪量化。"""
         if self.bypass:

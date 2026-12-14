@@ -95,6 +95,13 @@ class QuantS4DRecurrentKernel(nn.Module):
         # ---- 流式推理状态（forward_step 使用；整段 forward 不依赖它）----
         self._state = None
 
+        # ---- true_quant（inference-only）----
+        self.true_quant = False
+        self._tq = None
+        self._tq_state_r = None
+        self._tq_state_i = None
+        self.input_quantizer = None
+
     def _init_segment_quantizers(self):
         """为分段位宽创建额外的量化器（按位宽去重）。
 
@@ -321,6 +328,17 @@ class QuantS4DRecurrentKernel(nn.Module):
 
         B_batch, H, L = u.shape
 
+        if self.true_quant:
+            # Phase A：真整数递推 + C 读出；D/激活/Conv1x1/GLU 仍走 fake 路径
+            y = self._true_forward(u)
+            y = y + u * self.quantized_D(D).unsqueeze(-1)
+            y = dropout(activation(y))
+            y = self._quantize_activations(y, "gelu")
+            y = self._quantized_output_linear(y, output_linear)
+            if not transposed:
+                y = y.transpose(-1, -2)
+            return y, None
+
         # ---- 1) 参数：离散化 + 伪量化 ----
         A_bar, B_bar, C = self.quantized_params()
         D_q = self.quantized_D(D)
@@ -383,21 +401,184 @@ class QuantS4DRecurrentKernel(nn.Module):
         与整段 forward 相同：静态校准 + eval + no_grad 下，量化后的 SSM 参数
         与输入无关，只需要算一次。流式推理前调用可避免第 0 步的重复离散化。
         """
+        if self.true_quant:
+            return
         # 未校准时不要预热（否则会按默认 scale 触发一次兜底校准）
         if not (self.q_a.calibrated and self.q_b.calibrated and self.q_c.calibrated):
             return
         self.quantized_params()
 
+    #########################
+    # true_quant（inference-only）
+    #########################
+    @torch.no_grad()
+    def enable_true_quant(self):
+        """由已校准的 fake 量化器构造 integer 递推参数。
+
+        仅替换 SSM 递推核（A/B/state/C 读出）的数据通路：
+        - 权重/状态/输入都以整数码参与乘加；
+        - 用 Q15 per-head 乘子做 requant，clip 并入饱和；
+        - 读出每 head 一次 dequant。
+        D/qGELU/激活量化/Conv1x1/GLU 仍走原 fake/fp32 路径（Phase A）。
+        """
+        if getattr(self.cfg, "segment_bits", None):
+            raise RuntimeError("true_quant 不支持 segment_bits")
+        if not (self.cfg.quantize_state and self.cfg.quantize_activations
+                and self.cfg.quantize_weights):
+            raise RuntimeError("true_quant 需要 state/activation/weight 量化同时开启")
+        qs = (self.q_a, self.q_b, self.q_c, self.q_state)
+        if not all(q.calibrated for q in qs):
+            raise RuntimeError("true_quant 需要先完成静态校准")
+        if self.input_quantizer is None or not self.input_quantizer.calibrated:
+            raise RuntimeError("true_quant 需要已校准的 layer 输入激活量化器")
+        for q in (self.q_a, self.q_b, self.q_c, self.q_state,
+                  self.input_quantizer):
+            if q.dynamic:
+                raise RuntimeError("true_quant 只支持 static 校准")
+
+        A_bar, B_bar, C = self._discrete_params()
+        a_r, a_i = self.q_a.codes_complex(A_bar)
+        b_r, b_i = self.q_b.codes_complex(B_bar)
+        c_r, c_i = self.q_c.codes_complex(C)
+
+        def _f(x):
+            return x.detach().float().reshape(-1)
+
+        s_a, z_a = _f(self.q_a.scale), _f(self.q_a.zero_point)
+        s_b, z_b = _f(self.q_b.scale), _f(self.q_b.zero_point)
+        s_c, z_c = _f(self.q_c.scale), _f(self.q_c.zero_point)
+        s_h, z_h = _f(self.q_state.scale), _f(self.q_state.zero_point)
+        s_u, z_u = _f(self.input_quantizer.scale), _f(self.input_quantizer.zero_point)
+
+        dev = A_bar.device
+        F = 15
+        twoF = 1 << F
+        za = z_a.to(torch.int64).view(-1, 1)
+        zb = z_b.to(torch.int64).view(-1, 1)
+        zc = z_c.to(torch.int64).view(-1, 1)
+        a_r_c = a_r.to(torch.int64) - za
+        a_i_c = a_i.to(torch.int64) - za
+        b_r_c = b_r.to(torch.int64) - zb
+        b_i_c = b_i.to(torch.int64) - zb
+        c_r_c = c_r.to(torch.int64) - zc
+        c_i_c = c_i.to(torch.int64) - zc
+
+        z_h_l = z_h.to(torch.int64)
+        self._tq = {
+            "F": F,
+            "a_r": a_r_c,
+            "a_i": a_i_c,
+            "bsum_r": b_r_c.sum(dim=1),
+            "bsum_i": b_i_c.sum(dim=1),
+            "c_r": c_r_c,
+            "c_i": c_i_c,
+            "z_h": z_h_l,
+            "z_u": z_u.to(torch.int64),
+            "qmin": int(self.q_state.qmin),
+            "qmax": int(self.q_state.qmax),
+            "M_A": torch.round(s_a * twoF).to(torch.int64),
+            "M_B": torch.round(s_b * s_u / s_h * twoF).to(torch.int64),
+            "clip": torch.round(
+                float(self.cfg.state_clip) / s_h * twoF
+            ).to(torch.int64),
+            "s_y": (2.0 * s_c * s_h).to(dev),
+            "N_half": int(self.N_half),
+            "H": int(self.H),
+        }
+        self.true_quant = True
+        self._tq_state_r = None
+        self._tq_state_i = None
+        return self
+
+    def disable_true_quant(self):
+        self.true_quant = False
+        self._tq = None
+        self._tq_state_r = None
+        self._tq_state_i = None
+        return self
+
+    def _true_state_zeros(self, batch_size, device):
+        tq = self._tq
+        shape = (batch_size, tq["H"], tq["N_half"])
+        z = tq["z_h"].view(1, -1, 1).expand(*shape)
+        return z.to(torch.int16).clone(), z.to(torch.int16).clone()
+
+    @staticmethod
+    def _true_requant(num, shift):
+        half = 1 << (shift - 1)
+        sign = torch.sign(num)
+        return sign * ((num.abs() + half) >> shift)
+
+    def _true_step_codes(self, u_codes, h_r, h_i):
+        """一步真整数递推；返回 (y, new_h_r, new_h_i)。"""
+        tq = self._tq
+        a_r, a_i = tq["a_r"], tq["a_i"]
+        h_r = h_r.to(torch.int64)
+        h_i = h_i.to(torch.int64)
+
+        p_r = (a_r.unsqueeze(0) * h_r - a_i.unsqueeze(0) * h_i).sum(dim=-1)
+        p_i = (a_r.unsqueeze(0) * h_i + a_i.unsqueeze(0) * h_r).sum(dim=-1)
+
+        u_c = u_codes.to(torch.int64) - tq["z_u"].unsqueeze(0)
+        q_r = u_c * tq["bsum_r"].unsqueeze(0)
+        q_i = u_c * tq["bsum_i"].unsqueeze(0)
+
+        num_r = tq["M_A"].unsqueeze(0) * p_r + tq["M_B"].unsqueeze(0) * q_r
+        num_i = tq["M_A"].unsqueeze(0) * p_i + tq["M_B"].unsqueeze(0) * q_i
+        clip = tq["clip"].unsqueeze(0)
+        num_r = torch.clamp(num_r, -clip, clip)
+        num_i = torch.clamp(num_i, -clip, clip)
+
+        new_r = self._true_requant(num_r, tq["F"]) + tq["z_h"].unsqueeze(0)
+        new_i = self._true_requant(num_i, tq["F"]) + tq["z_h"].unsqueeze(0)
+        new_r = torch.clamp(new_r, tq["qmin"], tq["qmax"])
+        new_i = torch.clamp(new_i, tq["qmin"], tq["qmax"])
+
+        # 读出使用更新后的状态（与 fake 路径 y_t = 2Re(C x_t) 一致）
+        dot = (tq["c_r"].unsqueeze(0) * new_r
+               - tq["c_i"].unsqueeze(0) * new_i).sum(dim=-1)
+        y = dot.float() * tq["s_y"].unsqueeze(0)
+        return y, new_r, new_i
+
+    def _true_step(self, u_t):
+        u_codes = self.input_quantizer.codes(u_t)
+        y, h_r, h_i = self._true_step_codes(
+            u_codes, self._tq_state_r, self._tq_state_i
+        )
+        self._tq_state_r = h_r.to(torch.int16)
+        self._tq_state_i = h_i.to(torch.int16)
+        return y
+
+    def _true_forward(self, u):
+        """(B,H,L) 的整段真整数递推，返回 (B,H,L) 的 C 读出（已 dequant）。"""
+        u_codes = self.input_quantizer.codes(u)       # (B,H,L)
+        h_r, h_i = self._true_state_zeros(u.shape[0], u.device)
+        outs = []
+        for t in range(u.shape[-1]):
+            y, h_r, h_i = self._true_step_codes(u_codes[..., t], h_r, h_i)
+            outs.append(y)
+        return torch.stack(outs, dim=-1)
+
     def reset_state(self, batch_size, device=None):
         """重置流式递推状态 h_0 = 0（complex64，与整段 forward 的初值一致）。"""
         if device is None:
             device = next(self.parameters()).device
+        if self.true_quant:
+            self._tq_state_r, self._tq_state_i = self._true_state_zeros(
+                batch_size, device
+            )
+            return
         self._state = torch.zeros(
             batch_size, self.H, self.N_half, dtype=torch.cfloat, device=device
         )
 
     def select_active(self, keep):
         """ragged batching：把状态压缩到仍然活跃的样本。"""
+        if self.true_quant:
+            if self._tq_state_r is not None:
+                self._tq_state_r = self._tq_state_r[keep]
+                self._tq_state_i = self._tq_state_i[keep]
+            return
         if self._state is not None:
             self._state = self._state[keep]
 
@@ -414,6 +595,12 @@ class QuantS4DRecurrentKernel(nn.Module):
         注意：`segment_bits` 依赖 token 位置，逐步推理无法在不传位置的情况下
         选位宽，因此流式模式明确不支持（会抛 RuntimeError）。
         """
+        if self.true_quant:
+            if self._tq_state_r is None:
+                raise RuntimeError(
+                    "true_quant state 未初始化：请先调用 reset_state()"
+                )
+            return self._true_step(u_t)
         if state is None and self._state is None:
             raise RuntimeError(
                 "state 未初始化：请先调用 reset_state(batch_size, device)"
@@ -490,6 +677,7 @@ class QuantS4DRecurrentKernel(nn.Module):
 
     def calibrate_params(self):
         """按当前权重一次性校准 SSM 参数的量化范围（论文的 PTQ 参数校准）。"""
+        self.disable_true_quant()
         with torch.no_grad():
             A_bar, B_bar, C = self._discrete_params()
             self.q_a.calibrate_complex(A_bar)

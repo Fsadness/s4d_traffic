@@ -33,6 +33,7 @@ from fast_exit.batch_bench import bench_batch_graph  # noqa: E402
 from models.networks.s4d_classification import Model  # noqa: E402
 from quant.data import load_experiment_config, make_loader  # noqa: E402
 from quant.model import load_quant_checkpoint  # noqa: E402
+from quant.true_quant import to_true_quant  # noqa: E402
 
 
 def _fp_state(path):
@@ -116,6 +117,8 @@ def main():
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--true-quant", action="store_true",
+                    help="仅 quant kind：切换到 INT8 true-quant 推理（Phase A）")
     args = ap.parse_args()
     device = args.device
 
@@ -124,6 +127,8 @@ def main():
         model, cfg = build_fp(args.source, kernel, device)
     else:
         model, cfg = build_quant(args, device)
+        if args.true_quant:
+            to_true_quant(model)
 
     results = []
     for b in [int(v) for v in args.batch_sizes.split(",")]:
