@@ -346,13 +346,13 @@ def main():
     pix_true = cal["pixel_special_true"]
     for kind in ("PTQ", "QAT"):
         for precision in ("fake", "true"):
-            if args.only and args.only not in f"{kind}-w4a6-{precision}":
-                continue
             ck = f"{kind}-w4a6-{precision}"
             source = pix_fake if precision == "fake" else pix_true
             if ck not in source:
                 continue
             for ds in ("CIC", "AND"):
+                if args.only and args.only not in f"{ck}-{ds}":
+                    continue
                 if ds not in source[ck]:
                     continue
                 sp = source[ck][ds]
