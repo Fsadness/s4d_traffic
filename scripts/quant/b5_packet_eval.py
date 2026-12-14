@@ -283,6 +283,7 @@ def main():
         for B in batches_sizes:
             batches, labels = latency_batches(
                 cfg, "test", args.data_dir, B, args.latency_samples, seed=0)
+            batches = [(x.to(device), y) for x, y in batches]
             if runtime_kind == "quant":
                 r = runtime_quant(
                     model, mode, params, batches, device,
