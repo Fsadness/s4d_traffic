@@ -367,10 +367,10 @@ class QuantS4DClassification(nn.Module):
             q.calibrated = True
         invalidate_weight_cache(self)
 
-    def enable_true_quant(self):
+    def enable_true_quant(self, fixed_point_bits: int = 28):
         """把已校准的 fake 量化模型转换为 INT8 true-quant 推理（inference-only）。"""
         for layer in self.backbone.s4_layers:
-            layer.kernel.enable_true_quant()
+            layer.kernel.enable_true_quant(fixed_point_bits=fixed_point_bits)
         self.true_quant = True
         return self
 

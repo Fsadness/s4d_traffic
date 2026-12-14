@@ -99,7 +99,7 @@ def run_one(preset, variant, args, device):
     set_activation(model, args.activation)
     fake_acc, fake_pred = evaluate(model, loader, device)
 
-    to_true_quant(model)
+    to_true_quant(model, fixed_point_bits=args.fixed_point_bits)
     true_acc, true_pred = evaluate(model, loader, device)
     agree = float(true_pred.eq(fake_pred).float().mean() * 100)
 
@@ -128,6 +128,8 @@ def main():
     ap.add_argument("--activation", choices=["config", "gelu", "qgelu"],
                     default="config",
                     help="config=沿用模型 quant_config；gelu/qgelu 强制切换激活")
+    ap.add_argument("--fixed-point-bits", type=int, default=28,
+                    help="true-quant requant 定点位宽（默认 28；Phase B kernel 用 19/20）")
     ap.add_argument("--datasets", default="",
                     help="逗号分隔的 preset key；空=全部（cic_packet,cic_compressed,and_packet,and_compressed）")
     ap.add_argument("--variants", default="",

@@ -412,7 +412,7 @@ class QuantS4DRecurrentKernel(nn.Module):
     # true_quant（inference-only）
     #########################
     @torch.no_grad()
-    def enable_true_quant(self):
+    def enable_true_quant(self, fixed_point_bits: int = 28):
         """由已校准的 fake 量化器构造 integer 递推参数。
 
         仅替换 SSM 递推核（A/B/state/C 读出）的数据通路：
@@ -451,9 +451,9 @@ class QuantS4DRecurrentKernel(nn.Module):
         s_u, z_u = _f(self.input_quantizer.scale), _f(self.input_quantizer.zero_point)
 
         dev = A_bar.device
-        # 更高精度定点乘子：Phase A 先把“乘子量化误差”压到可忽略，
-        # 以隔离 fake→true 的表示/requant 差异（硬件可用 Q15/Q31 再评估）。
-        F = 28
+        # 参考实现默认 Q28；Phase B kernel 可用更低位宽（如 Q19/Q20），
+        # 通过该参数对比精度/溢出约束。
+        F = int(fixed_point_bits)
         twoF = 1 << F
         za = z_a.to(torch.int64).view(-1, 1)
         zb = z_b.to(torch.int64).view(-1, 1)
