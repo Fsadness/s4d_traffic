@@ -116,7 +116,7 @@ def _measure_quant(engine, xs, family, params, chunk, trunc_T=None,
 def _full_quant(engine, batches, family, params, chunk, trunc_T=None):
     ps, ss = [], []
     t0 = time.perf_counter()
-    for x, _ in batches:
+    for x in batches:
         if trunc_T is not None:
             x = x[:, :trunc_T].contiguous()
         out = engine.forward_early(x, family=family, params=params,
@@ -152,7 +152,7 @@ def _measure_fp(engine, xs, trunc_T=None, repeats=3):
 def _full_fp(engine, batches, trunc_T=None):
     ps, ss = [], []
     t0 = time.perf_counter()
-    for x, _ in batches:
+    for x in batches:
         if trunc_T is not None:
             x = x[:, :trunc_T].contiguous()
         final, info = engine.predict(x)
