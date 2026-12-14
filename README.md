@@ -682,6 +682,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/b6_results.md  # Phase B6 两组延迟对比结果表（自动生成）
 ├── docs/b7_full_test_all_models.md  # Phase B7 全量 test / FP-fast / quant 时延比
 ├── docs/b7_full_test.md  # Phase B7 逐模型逐 batch 结果表（自动生成）
+├── docs/accelerated_inference_report.md  # 加速推理技术报告（FP graph / true quant / bucket early exit）
 ├── docs/fp_fast_bucket.md  # FP-fast batch / bucket CUDA Graph
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
