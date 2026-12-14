@@ -451,7 +451,9 @@ class QuantS4DRecurrentKernel(nn.Module):
         s_u, z_u = _f(self.input_quantizer.scale), _f(self.input_quantizer.zero_point)
 
         dev = A_bar.device
-        F = 15
+        # 更高精度定点乘子：Phase A 先把“乘子量化误差”压到可忽略，
+        # 以隔离 fake→true 的表示/requant 差异（硬件可用 Q15/Q31 再评估）。
+        F = 28
         twoF = 1 << F
         za = z_a.to(torch.int64).view(-1, 1)
         zb = z_b.to(torch.int64).view(-1, 1)
