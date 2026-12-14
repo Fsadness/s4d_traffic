@@ -426,6 +426,21 @@ python scripts/quant/quant_fast_exit.py bench  --fast fast.pth --split valid --m
 - 每步约 0.56 ms（FP fast 约 0.14 ms），差额来自每步状态/激活量化器；详见
   [docs/quant_fast_exit.md](docs/quant_fast_exit.md)。
 
+### Batch CUDA Graph（no early exit，B=8/32）
+
+`fast_exit/batch_graph.py` 对固定 `(B,L)` 的全段前向（FP conv / FP recurrent /
+QAT / PTQ）做整段 CUDA Graph 捕获；不涉及早退，用于 batch 化吞吐基线：
+
+```bash
+python scripts/batch_graph_eval.py --source <exp> --kind qat \
+    --quant-ckpt <quant_best.pth> --batch-sizes 1,8,32 \
+    --split valid --max-batches 4 --device cuda
+```
+
+RTX 3080 实测（packet L=320）：FP recurrent B=32 **0.633 ms/样本**（4.96×）；
+QAT fake B=32 **2.30 ms/样本**（6.8×）；FP conv B=32 已接近必要计算（1.19×）。
+详见 [docs/batch_graph.md](docs/batch_graph.md)。
+
 ---
 
 ## 量化（可选）
@@ -498,17 +513,21 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 │   ├── quant_model.py       # QuantFastS4DExitModel（fake-quant fast）
 │   ├── quant_convert.py     # PTQ/QAT -> fast_quant.pth
 │   ├── quant_parity.py      # quant fast vs streaming 等价性
-│   └── quant_bench.py       # eager full / eager stream / quant fast
+│   ├── quant_bench.py       # eager full / eager stream / quant fast
+│   ├── batch_graph.py       # 固定 (B,L) 整段 CUDA Graph（no early exit）
+│   └── batch_bench.py       # eager vs batch graph 延迟/吞吐
 ├── quant/                   # 量化库（伪量化 / 量化核 / 校准 / QAT / 显存估算）
 ├── scripts/quant/           # 量化入口：ptq_eval / qat_train / diag_components
 ├── scripts/early_exit.py    # 早退标定/打包/评估/推理 CLI
 ├── scripts/fast_exit.py  # batch=1 fast 转换/等价性/延迟 CLI
 ├── scripts/quant/quant_fast_exit.py  # fake-quant batch=1 fast CLI
+├── scripts/batch_graph_eval.py       # FP/quant batch graph 实测 CLI
 ├── configs/quant/           # 量化策略文件（含按序列位置分段）
 ├── docs/quantization.md     # 量化实验说明
 ├── docs/early_exit.md       # 早退工程化说明
 ├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph 说明
 ├── docs/quant_fast_exit.md  # fake-quant batch=1 fast 说明
+├── docs/batch_graph.md      # batch CUDA Graph（no early exit）说明
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
