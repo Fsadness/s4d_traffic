@@ -17,6 +17,9 @@ logs/
 # Early-exit bundles / single-file exports
 exports/
 
+# Locally compiled CUDA kernels (build via quant/build_int_kernel.sh)
+quant/_int_kernel.so
+
 # Virtual environments
 .venv
 

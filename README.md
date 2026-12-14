@@ -460,6 +460,21 @@ RTX 3080 实测（packet L=320）：FP recurrent B=32 **0.633 ms/样本**（4.96
 QAT fake B=32 **2.30 ms/样本**（6.8×）；FP conv B=32 已接近必要计算（1.19×）。
 详见 [docs/batch_graph.md](docs/batch_graph.md)。
 
+### Phase B B0/B1：FP32 vs INT8 persistent 递推 kernel
+
+`quant/int_kernel.cu` 用同骨架（warp-per-(batch,head)、状态寄存器、warp 归约）
+实现 B0（FP32 nofake/fake）与 B1（int8 码 + int32 累加 + QF requant）。RTX 3080、
+CIC packet QAT：**B32 int8/FP = 1.07×**、pixel B32 **1.02×**；B1 为 1.42—1.54×
+（延迟受限）；int8 kernel 与同 F 整数参考逐元素 0.0 误差。
+
+```bash
+bash quant/build_int_kernel.sh
+python scripts/quant/int_kernel_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
+    --data-dir <data> --batch-sizes 1,8,32 --device cuda
+```
+
+详见 [docs/int_kernel_b01.md](docs/int_kernel_b01.md)。
+
 ---
 
 ## 量化（可选）
