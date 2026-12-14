@@ -1,0 +1,122 @@
+# 量化模型的顺序递推与提前退出（quant early exit）
+
+> 目标：为量化模型补上与 FP 模型 `models/networks/s4d_classification.py` 的
+> `streaming=True` 分支**同构**的顺序递推 / 提前退出能力，并复用 `policies/` 里的
+> 退出策略（策略只依赖 logits，与是否量化无关）。
+>
+> 实现入口：`quant/model.py`（模型层）、`quant/runtime.py`（部署运行时）、
+> `scripts/quant/quant_exit_eval.py`（评估 CLI）。
+
+---
+
+## 1. 设计
+
+FP 模型的流式分支提供如下接口，量化模型逐一对齐：
+
+| FP `Model`（streaming=True） | 量化 `QuantS4DClassification` | 说明 |
+|---|---|---|
+| `reset_state(B, device, total_steps)` | 同名 | 各层 `h_0=0`、池化和、退出掩码、策略状态 |
+| `forward_step(x_t)` | 同名 | 单步：encoder→q_in→每层递推→q_block→pool→q_head→decoder |
+| `_step_compact(x_t, t)` | 同名 | ragged batching 的单步（压缩后的 active batch） |
+| `_forward_stream(x, early_stop)` | 同名 | 整段流式前向，可被策略提前结束 |
+| `forward_stream_ragged(x, sync_every)` | 同名 | 已退出样本移出 batch，真实减少计算 |
+| `forward_step_logits(x)` | 同名 | 逐步递推的精确 logits（无策略，dump 轨迹用） |
+| `forward_prefix_logits(x)` | 同名 | 整段前向 + prefix mean 的 logits（轨迹用） |
+| `get_statistics()` | 同名 | 平均退出步 / 早退比例 |
+| `forward(x, early_stop=True)` | 同名 | streaming=True 时返回 `(logits, info)` |
+
+量化特有的部分：
+
+- 单步递推状态 `kernel._state` 是 **fake-quant 后的 complex64**（在量化网格上），
+  与整段 forward 的循环体逐步等价；
+- 单步的激活量化（qGELU 输出 / Conv1x1 输出 / GLU 输出 / 块输出 / 池化后）
+  都复用同一组 per-head 静态量化器，与整段路径共享 scale/zero_point；
+- `forward_step` 内 D 跳连、qGELU、Conv1x1/GLU 的算子顺序与整段
+  `QuantS4DRecurrentKernel.forward` 完全一致；
+- 推理前调用 `model.prepare_for_inference()` 预热 `Q(Ā/B̄/C)` / `Q(W)` 缓存。
+
+## 2. 用法
+
+### 2.1 模型级
+
+```python
+from quant.model import load_quant_checkpoint
+
+model = load_quant_checkpoint(
+    "quant_best.pth", map_location="cuda", streaming=True,
+    early_stop_strategy=None, debug=True,
+)
+model.eval()
+model.set_quantization(True)
+model.prepare_for_inference()
+
+logits, info = model.forward_stream_ragged(x, sync_every=8)
+# logits: (B, d_output)，为退出时刻的 logits
+# info: stop_step / steps / prediction / confidence
+```
+
+### 2.2 运行时（推荐部署入口，与 `early_exit/runtime.py` 对应）
+
+```python
+from quant.runtime import load_quant_exit_model
+
+m = load_quant_exit_model(
+    "quant_best.pth",
+    family="conf-static",
+    params={"tau": 0.99, "patience": 2},   # canonical 键，见 early_exit/config.py
+)
+logits, info = m.predict(x, mode="ragged", sync_every=8)
+payload = m.evaluate(test_loader, split="test")
+# payload["streaming"]: exit_acc / full_acc / avg_steps / p95_steps / work_pct / ...
+```
+
+### 2.3 CLI
+
+```bash
+python scripts/quant/quant_exit_eval.py \
+    --ckpt-dir <训练实验目录> --quant-ckpt <quant_best.pth> \
+    --policy conf-static --policy-params '{"tau":0.99,"patience":2}' \
+    --split test --max-samples 256 --sync-every 8 \
+    --out quant_exit_test.json
+```
+
+## 3. 语义与口径
+
+- **退出时刻的 logits**：与 FP 一致，早退样本的预测固定在退出时刻，而不是循环
+  最后一轮的 logits；
+- **full 基线**：`forward_step_logits(x)[:, -1]`，即同一权重的逐步全长递推；
+- **ragged batching**：`sync_every>1` 时每 k 步才做一次 device→host 同步与压缩，
+  摊薄同步开销（代价是最多多算 k-1 步）；
+- **精度口径**：与 `quant/evaluate.py` 一致（量化开启、静态校准、eval 模式）；
+- **策略复用**：`policies/` 里的 `none / conf-static / margin-static / combo-static /
+  conf-annealed / conf-3stage` 直接可用，无需针对量化改造。
+
+## 4. 限制
+
+1. **不支持 `segment_bits`**：按 token 位置分段位宽依赖位置，流式逐步推理无法在不
+   传位置的情况下选位宽；`forward_step` 会抛 `RuntimeError`。需要分段位宽时请用
+   整段 `forward`。
+2. **仅静态校准**：`calibration="dynamic"` 每步重算 scale，无法与流式状态机/常量
+   缓存配合；流式部署请使用 `static`。
+3. **仅推理**：流式路径假设 `eval()` + 量化开启（与 PTQ/QAT 评估一致）。
+4. **fast_exit 折叠模型尚未覆盖量化**：FP 的 `fast_exit/`（batch-1 CUDA Graph
+   折叠模型）目前只支持 FP 模型；量化版的折叠导出可作为后续工作。
+5. `prenorm` 时 q_in/q_block 的位置与整段 forward 保持完全一致（逐 token 应用）。
+
+## 5. 等价性测试
+
+`tests/test_quant_early_exit.py`（CPU 秒级）覆盖：
+
+- 流式逐步 logits == 整段 forward（末步）；
+- `forward_prefix_logits` == `forward_step_logits`；
+- ragged == dense（无策略时），且步数/stop_step 正确；
+- 策略在第 4 步停止时 `stop_step/steps` 正确，退出 logits 固定在退出时刻；
+- `segment_bits` 流式抛错；
+- 量化 checkpoint 保存/加载后流式结果一致；
+- `QuantExitModel.evaluate` 在 `none` 策略下 `exit_acc == full_acc`。
+
+运行：
+
+```bash
+python tests/test_quant_early_exit.py -v
+```

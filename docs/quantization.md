@@ -20,12 +20,14 @@ quant/                       # 量化库
 ├── qat.py                   # QAT（STE + 梯度裁剪 + 三种参数化）
 ├── memory.py                # 权重/状态显存估算（分段时按平均状态位宽）
 ├── cli.py                   # 脚本共用的量化参数与策略构造
+├── runtime.py               # 量化模型流式推理/提前退出运行时（QuantExitModel）
 └── repo.py                  # 定位仓库根目录
 
 scripts/quant/               # 入口
 ├── ptq_eval.py              # PTQ 评估（单策略 / 位宽扫描）
 ├── qat_train.py             # QAT 微调
-└── diag_components.py       # 组件消融
+├── diag_components.py       # 组件消融
+└── quant_exit_eval.py       # 量化模型 + 提前退出评估
 
 configs/quant/               # 策略文件（可被 PTQ / QAT 共用）
 ├── paper_w4a6.yaml
@@ -33,6 +35,7 @@ configs/quant/               # 策略文件（可被 PTQ / QAT 共用）
 └── segment_8_4.yaml         # 前 800 token 8-bit，其余 4-bit
 
 tests/test_quant_smoke.py    # 单元 + 集成冒烟
+tests/test_quant_early_exit.py  # 顺序递推 / 提前退出等价性测试
 ```
 
 ---
@@ -287,3 +290,32 @@ FP best.pth
 | Table III：显存节省 | `memory.py` |
 | Fig.2：单组件消融 | `scripts/quant/diag_components.py` |
 | （扩展）按序列位置的混合精度 | `QuantConfig.segment_bits` |
+
+---
+
+## 8. 顺序递推与提前退出（量化模型）
+
+与 FP 模型 `models/networks/s4d_classification.py` 的 `streaming=True` 分支同构，
+量化模型提供 `reset_state / forward_step / forward_step_logits /
+forward_prefix_logits / forward_stream_ragged`，并复用 `policies/` 的退出策略
+（策略只依赖 logits，与量化无关）。
+
+部署运行时与 CLI：
+
+```python
+from quant.runtime import load_quant_exit_model
+m = load_quant_exit_model("quant_best.pth", family="conf-static",
+                          params={"tau": 0.99, "patience": 2})
+logits, info = m.predict(x)          # ragged batching
+payload = m.evaluate(loader, split="test")
+```
+
+```bash
+python scripts/quant/quant_exit_eval.py \
+    --ckpt-dir <实验目录> --quant-ckpt <quant_best.pth> \
+    --policy conf-static --policy-params '{"tau":0.99,"patience":2}' \
+    --split test
+```
+
+限制：流式模式不支持 `segment_bits`，只支持 `calibration="static"`；详见
+[docs/quant_early_exit.md](quant_early_exit.md)。

@@ -92,6 +92,9 @@ class QuantS4DRecurrentKernel(nn.Module):
         for name in ("_cached_A_bar", "_cached_B_bar", "_cached_C", "_cached_D"):
             self.register_buffer(name, None, persistent=False)
 
+        # ---- 流式推理状态（forward_step 使用；整段 forward 不依赖它）----
+        self._state = None
+
     def _init_segment_quantizers(self):
         """为分段位宽创建额外的量化器（按位宽去重）。
 
@@ -371,6 +374,87 @@ class QuantS4DRecurrentKernel(nn.Module):
         return y, None
 
     #########################
+    # 流式逐步前向（顺序递推 / 提前退出）
+    #########################
+    @torch.no_grad()
+    def prepare_for_inference(self):
+        """预热推理缓存（Q(Ā/B̄/C)）。
+
+        与整段 forward 相同：静态校准 + eval + no_grad 下，量化后的 SSM 参数
+        与输入无关，只需要算一次。流式推理前调用可避免第 0 步的重复离散化。
+        """
+        # 未校准时不要预热（否则会按默认 scale 触发一次兜底校准）
+        if not (self.q_a.calibrated and self.q_b.calibrated and self.q_c.calibrated):
+            return
+        self.quantized_params()
+
+    def reset_state(self, batch_size, device=None):
+        """重置流式递推状态 h_0 = 0（complex64，与整段 forward 的初值一致）。"""
+        if device is None:
+            device = next(self.parameters()).device
+        self._state = torch.zeros(
+            batch_size, self.H, self.N_half, dtype=torch.cfloat, device=device
+        )
+
+    def select_active(self, keep):
+        """ragged batching：把状态压缩到仍然活跃的样本。"""
+        if self._state is not None:
+            self._state = self._state[keep]
+
+    def forward_step(self, u_t):
+        """单步递推：u_t (B, H) -> y_t (B, H)（仅 C 路读出）。
+
+        与整段 forward 的循环体逐步等价：
+            x = A·x + B·u_t -> clip -> Q_h -> y = 2·Re(Σ C·x)
+        D 跳连、qGELU、Conv1x1/GLU 由 `QuantS4DLayer.forward_step` 完成。
+
+        注意：`segment_bits` 依赖 token 位置，逐步推理无法在不传位置的情况下
+        选位宽，因此流式模式明确不支持（会抛 RuntimeError）。
+        """
+        if self._state is None:
+            raise RuntimeError(
+                "state 未初始化：请先调用 reset_state(batch_size, device)"
+            )
+        if getattr(self.cfg, "segment_bits", None):
+            raise RuntimeError(
+                "segment_bits 按 token 位置分段，流式逐步推理暂不支持；"
+                "请使用整段 forward 或去掉 segment_bits"
+            )
+        A_bar, B_bar, C = self.quantized_params()
+        x = A_bar.unsqueeze(0) * self._state + B_bar.unsqueeze(0) * u_t.unsqueeze(-1)
+        x = clip_state(x, self.cfg.state_clip)
+        if self.cfg.quantize_state and self._active(self.q_state):
+            x = self.q_state.forward_complex(x)
+        self._state = x
+        return 2.0 * (C.unsqueeze(0) * x).sum(dim=-1).real
+
+    def quantize_step_activation(self, y: torch.Tensor, kind: str) -> torch.Tensor:
+        """对逐步张量 (B, H) / (B, 2H) 做激活量化（与整段路径同 per-head scale）。"""
+        if not self.cfg.quantize_activations:
+            return y
+        if getattr(self.cfg, "segment_bits", None):
+            raise RuntimeError(
+                "segment_bits 按 token 位置分段，流式逐步推理暂不支持"
+            )
+        quantizer = self._act_quantizer(kind, self.cfg.bits_act)
+        return quantizer(y) if self._active(quantizer) else y
+
+    def step_output_linear(self, y: torch.Tensor, output_linear: nn.Module):
+        """逐步 Conv1d(1x1) + 激活量化 + GLU（与整段 `_quantized_output_linear` 对齐）。"""
+        conv = output_linear[0]
+        if hasattr(conv, "quantized_weight"):
+            w = conv.quantized_weight()
+        else:
+            w = conv.weight
+            if hasattr(conv, "weight_quantizer"):
+                w = conv.weight_quantizer(w)
+        y = F.conv1d(y.unsqueeze(-1), w, conv.bias).squeeze(-1)
+        y = self.quantize_step_activation(y, "conv")
+        y = F.glu(y, dim=-1)
+        y = self.quantize_step_activation(y, "out")
+        return y
+
+    #########################
     # 输出混合（Conv1D + GLU）
     #########################
     def _quantized_output_linear(self, y: torch.Tensor, output_linear: nn.Module):
@@ -395,15 +479,6 @@ class QuantS4DRecurrentKernel(nn.Module):
     def _active(quantizer) -> bool:
         """量化器是否需要执行（启用中，或校准观察中）。"""
         return quantizer.enabled or quantizer.observing
-
-    #########################
-    # 杂项
-    #########################
-    def reset_state(self, batch_size, device):
-        """为流式推理预留的接口（与仓库命名一致）。"""
-        self._state = torch.zeros(
-            batch_size, self.H, self.N_half, dtype=torch.cfloat, device=device
-        )
 
     def calibrate_params(self):
         """按当前权重一次性校准 SSM 参数的量化范围（论文的 PTQ 参数校准）。"""

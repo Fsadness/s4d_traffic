@@ -1,0 +1,234 @@
+"""runtime.py —— 量化模型的流式推理 / 提前退出运行时。
+
+与 FP 模型对应物 `early_exit/runtime.py` 的 `ExitModel` 完全同构：
+
+    QuantExitModel(model, policy, meta, device)
+        .predict(x, mode="ragged"|"dense")
+        .predict_dense(x)
+        .evaluate(loader, split=...)
+
+区别只在模型是量化模型（fake-quant 权重/状态/激活 + 静态校准），而策略对象
+直接复用 `policies/`（策略只依赖 logits，与量化无关）。
+
+典型用法：
+
+    from quant.runtime import load_quant_exit_model
+    m = load_quant_exit_model("quant_best.pth", family="conf-static",
+                              params={"tau": 0.99, "patience": 2})
+    logits, info = m.predict(x)          # ragged batching，真实减少计算
+    payload = m.evaluate(loader, split="test")
+
+注意：
+- 加载后调用 `model.set_quantization(True)` / `prepare_for_inference()`，与 PTQ/QAT
+  评估口径一致（静态校准、量化开启、不再 observe）；
+- `segment_bits`（按 token 位置分段位宽）不支持逐步流式推理，加载时请使用无分段
+  的量化 checkpoint（`forward_step` 会抛 RuntimeError）。
+"""
+
+import json
+import os
+import time
+
+import numpy as np
+import torch
+
+from .repo import ensure_repo_path
+
+ensure_repo_path()
+
+from engine.metrics import compute_metrics  # noqa: E402
+from early_exit.config import policy_from_params  # noqa: E402
+from policies import build_exit_policy  # noqa: E402
+
+from .model import load_quant_checkpoint  # noqa: E402
+
+
+class QuantExitModel:
+    """一个已加载的量化早退模型（权重 + 量化配置 + 策略）。"""
+
+    def __init__(self, model, policy, meta, device="cpu"):
+        self.model = model
+        self.policy = policy
+        self.meta = meta
+        self.device = device
+
+    def _as_input(self, x):
+        if not torch.is_tensor(x):
+            x = torch.as_tensor(x)
+        if x.dim() == 2:
+            x = x.unsqueeze(0)
+        if x.dim() != 3:
+            raise ValueError(
+                f"expected (B,L,d_input) or (L,d_input), got {tuple(x.shape)}"
+            )
+        return x.to(self.device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def predict(self, x, mode="ragged", sync_every=8):
+        """返回 (logits, info)；logits 是退出时刻的 logits（与 FP 版一致）。"""
+        x = self._as_input(x)
+        if mode == "ragged":
+            return self.model.forward_stream_ragged(x, sync_every=sync_every)
+        if mode == "dense":
+            return self.model(x)
+        raise ValueError("mode must be 'ragged' or 'dense'")
+
+    @torch.no_grad()
+    def predict_dense(self, x):
+        return self.predict(x, mode="dense")
+
+    def describe(self):
+        return {
+            "policy": self.policy.describe() if self.policy is not None else "none",
+            "checkpoint": self.meta.get("checkpoint"),
+            "quant_config": self.meta.get("quant_config"),
+            "segment_bits": (self.meta.get("quant_config") or {}).get("segment_bits"),
+            "dataset": self.meta.get("dataset"),
+            "tokenizer": self.meta.get("tokenizer"),
+        }
+
+    @torch.no_grad()
+    def evaluate(self, loader, split="test", sync_every=8, out_dir=None):
+        """在 DataLoader 上评估早退与全长基线（量化模型）。
+
+        与 `early_exit/runtime.py::ExitModel.evaluate` 同口径：
+        - `exit_acc`：按策略退出时的准确率；
+        - `full_acc`：同一权重的逐步全长 logits（`forward_step_logits[:, -1]`）；
+        - `steps`：退出步数（1-based），`work_pct = mean(steps)/L`。
+        """
+        use_cuda = str(self.device).startswith("cuda")
+        d_output = int(getattr(self.model, "d_output", 0) or 0)
+        class_names = [str(i) for i in range(max(d_output, 1))]
+
+        all_targets, all_preds, all_probs, all_losses, all_margins = [], [], [], [], []
+        full_preds, steps_all, latencies = [], [], []
+
+        for inputs, targets in loader:
+            inputs = inputs.to(self.device, non_blocking=True)
+            targets = targets.to(self.device, non_blocking=True)
+            if use_cuda:
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+
+            logits, info = self.model.forward_stream_ragged(
+                inputs, sync_every=sync_every
+            )
+            steps = info["stop_step"] + 1
+
+            if use_cuda:
+                torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+            bs = int(inputs.size(0))
+            latencies.extend([dt / max(bs, 1)] * bs)
+
+            probs = torch.softmax(logits, dim=-1)
+            max_probs, preds = probs.max(dim=-1)
+            sorted_probs, _ = probs.sort(dim=-1, descending=True)
+            margins = sorted_probs[:, 0] - sorted_probs[:, 1]
+            losses = torch.nn.functional.cross_entropy(
+                logits, targets, reduction="none"
+            )
+
+            # 全长基线：同一权重的逐步递推（不走策略）
+            full_logits = self.model.forward_step_logits(inputs)[:, -1]
+            full_preds.extend(full_logits.argmax(dim=-1).cpu().tolist())
+
+            all_targets.extend(targets.cpu().tolist())
+            all_preds.extend(preds.cpu().tolist())
+            all_probs.extend(max_probs.cpu().tolist())
+            all_losses.extend(losses.cpu().tolist())
+            all_margins.extend(margins.cpu().tolist())
+            steps_all.extend(steps.cpu().tolist())
+
+        targets_np = np.asarray(all_targets)
+        preds_np = np.asarray(all_preds)
+        probs_np = np.asarray(all_probs)
+        losses_np = np.asarray(all_losses)
+        lat_np = np.asarray(latencies)
+        full_np = np.asarray(full_preds)
+        steps_np = np.asarray(steps_all, dtype=np.int64)
+
+        result = compute_metrics(
+            targets_np, preds_np, probs_np, losses_np, lat_np,
+            class_names, float(np.mean(all_margins)),
+        )
+        full_acc = float((full_np == targets_np).mean() * 100.0)
+        exit_acc = float(result["overall"]["accuracy"])
+        L = int(getattr(self.model, "_total_steps", 0) or steps_np.max())
+
+        streaming = {
+            "split": split,
+            "policy": self.policy.describe() if self.policy is not None else "none",
+            "total_steps": L,
+            "avg_steps": round(float(steps_np.mean()), 3),
+            "p50_steps": round(float(np.percentile(steps_np, 50)), 3),
+            "p90_steps": round(float(np.percentile(steps_np, 90)), 3),
+            "p95_steps": round(float(np.percentile(steps_np, 95)), 3),
+            "p99_steps": round(float(np.percentile(steps_np, 99)), 3),
+            "work_pct": round(100.0 * float(steps_np.mean()) / max(L, 1), 3),
+            "early_exit_ratio": round(float((steps_np < L).mean()) * 100.0, 3),
+            "full_acc": round(full_acc, 4),
+            "exit_acc": round(exit_acc, 4),
+            "delta_acc": round(full_acc - exit_acc, 4),
+            "latency_ms_per_sample": round(float(np.mean(lat_np)) * 1000.0, 4),
+        }
+        payload = {
+            "overall": result["overall"],
+            "per_class": result["per_class"],
+            "streaming": streaming,
+            "quant_config": self.meta.get("quant_config"),
+        }
+
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, f"quant_exit_{split}.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, ensure_ascii=False)
+        return payload
+
+
+def load_quant_exit_model(
+    path,
+    family="none",
+    params=None,
+    device=None,
+    debug=True,
+    record_history=False,
+):
+    """加载量化 checkpoint + 早退策略，返回 `QuantExitModel`。
+
+    Args:
+        path: `quant_best.pth` / `quant_epochN.pth`（含 quant_config 与量化 buffer）
+        family: `policies` 里的策略族名（"none"/"conf-static"/...）
+        params: 策略参数字典（canonical 键，见 `early_exit.config`）
+        device: "cuda"/"cpu"，默认自动
+    """
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    params = dict(params or {})
+    if family in (None, "none"):
+        family = "none"
+        policy = build_exit_policy("none")
+    else:
+        policy = policy_from_params(family, params)
+
+    model = load_quant_checkpoint(
+        path,
+        map_location=device,
+        streaming=True,
+        early_stop_strategy=policy,
+        debug=debug,
+        record_history=record_history,
+    )
+    model.eval()
+    model.set_quantization(True)
+    model.set_observing(False)
+    model.prepare_for_inference()
+
+    meta = {
+        "checkpoint": os.path.abspath(path),
+        "policy_family": family,
+        "policy_params": params,
+        "policy": policy.describe() if hasattr(policy, "describe") else family,
+        "quant_config": model.cfg.to_dict(),
+    }
+    return QuantExitModel(model, policy, meta, device)
