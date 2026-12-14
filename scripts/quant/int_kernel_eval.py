@@ -184,10 +184,10 @@ def ref_int8(u_code, p, F, clip_code=None):
         xbi = bi.unsqueeze(0) * uc.unsqueeze(-1)
         numr = p["MA"].view(1, -1, 1) * xar + p["MB"].view(1, -1, 1) * xbr
         numi = p["MA"].view(1, -1, 1) * xai + p["MB"].view(1, -1, 1) * xbi
-        if clip_code is not None and int(clip_code) > 0:
-            c = int(clip_code)
-            numr = torch.clamp(numr, -c, c)
-            numi = torch.clamp(numi, -c, c)
+        if clip_code is not None:
+            c = clip_code.to(numr.device).view(1, -1, 1)
+            numr = torch.where(c > 0, torch.clamp(numr, -c, c), numr)
+            numi = torch.where(c > 0, torch.clamp(numi, -c, c), numi)
         qr = (numr + half) >> F
         qi = (numi + half) >> F
         z = p["zh"].view(1, -1, 1)
