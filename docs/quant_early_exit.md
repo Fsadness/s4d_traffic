@@ -91,6 +91,32 @@ python scripts/quant/quant_exit_eval.py \
 - **策略复用**：`policies/` 里的 `none / conf-static / margin-static / combo-static /
   conf-annealed / conf-3stage` 直接可用，无需针对量化改造。
 
+### 3.1 数值一致性（重要：cudnn TF32）
+
+整段 forward 的 Conv1d(1x1) 是 `(B,H,L)` 形状的 GEMM，逐步 forward 是 `(B,H,1)`。
+本仓库 GPU 环境默认 `torch.backends.cudnn.allow_tf32 = True`，两种形状的 TF32
+舍入路径不同（实测 conv 差 ~1.5e-3）；该差异在 6-bit 激活量化处被放大成整步误差，
+经过 4 层后 full/streaming 的 logits 最大差可达 **3.58**（真实 QAT checkpoint、
+64 样本；argmax/精度仍完全一致：93.75% vs 93.75%，预测一致率 100%）。
+
+**关闭 cudnn TF32 后，full 与 streaming 的 logits 逐比特一致（实测 max|d| = 0）。**
+
+因此：
+
+- 做一致性验证 / 轨迹复现时，用 `quant.runtime.deterministic_quant_inference()`：
+  ```python
+  from quant.runtime import deterministic_quant_inference
+  with deterministic_quant_inference():
+      logits_full = model_full(x)
+      logits_stream, info = model_stream.forward_stream_ragged(x)
+  ```
+  或在 CLI 加 `--deterministic`；
+- 若要复现既有 PTQ/QAT 全量评估的默认口径（TF32 on），不要改全局开关；
+- **早退策略的标定与部署应使用同一数值口径**：若策略参数来自 full-trajectory
+  （`forward_prefix_logits`，TF32 on），而部署走 streaming（TF32 路径不同），
+  置信度分布会有偏移；建议用 `deterministic_quant_inference()` 统一，或直接用
+  `QuantExitModel.evaluate` 的 streaming 轨迹标定。
+
 ## 4. 限制
 
 1. **不支持 `segment_bits`**：按 token 位置分段位宽依赖位置，流式逐步推理无法在不
@@ -114,6 +140,15 @@ python scripts/quant/quant_exit_eval.py \
 - `segment_bits` 流式抛错；
 - 量化 checkpoint 保存/加载后流式结果一致；
 - `QuantExitModel.evaluate` 在 `none` 策略下 `exit_acc == full_acc`。
+
+真实 checkpoint 的逐比特一致性测试是可选集成测试，默认跳过；设置环境变量后运行：
+
+```bash
+QUANT_EXIT_INTEGRATION_EXP=<训练实验目录> \
+QUANT_EXIT_INTEGRATION_CKPT=<quant_best.pth> \
+QUANT_EXIT_INTEGRATION_DATA=<data_dir> \
+python tests/test_quant_early_exit.py -v
+```
 
 运行：
 

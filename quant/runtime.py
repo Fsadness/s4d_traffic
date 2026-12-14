@@ -28,6 +28,7 @@
 import json
 import os
 import time
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -41,6 +42,31 @@ from early_exit.config import policy_from_params  # noqa: E402
 from policies import build_exit_policy  # noqa: E402
 
 from .model import load_quant_checkpoint  # noqa: E402
+
+
+@contextmanager
+def deterministic_quant_inference(enabled: bool = True):
+    """临时关闭 TF32（cudnn matmul），用于 full 与 streaming 的逐比特对齐。
+
+    原因：整段 forward 的 Conv1d(1x1) 是 (B,H,L) 形状的 GEMM，而逐步 forward 是
+    (B,H,1)——在 `torch.backends.cudnn.allow_tf32=True`（本仓库环境默认）下两者
+    的 TF32 舍入路径不同，差异约 1e-3；量化模型在 6-bit 激活量化处会把边界元素
+    放大成整步误差，导致 full/streaming 的 logits 出现可见差异（实测最大 3.58）。
+
+    关闭 cudnn TF32 后，两条路径的 conv 结果逐比特一致（实测 max|d|=0），因此：
+    - 做“full vs streaming”一致性验证、或要复现同一条轨迹时，用本 context；
+    - 若要复现既有 PTQ/QAT 全量评估口径（默认 TF32 on），则不要改全局开关。
+    """
+    old_cudnn = torch.backends.cudnn.allow_tf32
+    old_matmul = torch.backends.cuda.matmul.allow_tf32
+    if enabled:
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = old_cudnn
+        torch.backends.cuda.matmul.allow_tf32 = old_matmul
 
 
 class QuantExitModel:
@@ -95,6 +121,9 @@ class QuantExitModel:
         - `exit_acc`：按策略退出时的准确率；
         - `full_acc`：同一权重的逐步全长 logits（`forward_step_logits[:, -1]`）；
         - `steps`：退出步数（1-based），`work_pct = mean(steps)/L`。
+
+        如需与“整段 forward”逐比特对齐（cudnn TF32 差异），请把本调用包在
+        `deterministic_quant_inference()` 内。
         """
         use_cuda = str(self.device).startswith("cuda")
         d_output = int(getattr(self.model, "d_output", 0) or 0)

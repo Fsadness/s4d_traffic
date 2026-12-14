@@ -233,5 +233,50 @@ class QuantStreamingTest(unittest.TestCase):
             self.assertIn(key, s)
 
 
+@unittest.skipUnless(
+    os.environ.get("QUANT_EXIT_INTEGRATION_EXP")
+    and os.environ.get("QUANT_EXIT_INTEGRATION_CKPT"),
+    "设置 QUANT_EXIT_INTEGRATION_EXP/CKPT/DATA 后运行真实 checkpoint 一致性验证",
+)
+class QuantExitIntegrationTest(unittest.TestCase):
+    """真实量化 checkpoint：full 与 streaming 在确定性模式下应逐比特一致。"""
+
+    def test_real_checkpoint_streaming_bitwise_parity(self):
+        from quant.data import load_experiment_config, make_loader
+        from quant.model import load_quant_checkpoint
+        from quant.runtime import deterministic_quant_inference
+
+        exp = os.environ["QUANT_EXIT_INTEGRATION_EXP"]
+        ckpt = os.environ["QUANT_EXIT_INTEGRATION_CKPT"]
+        data_dir = os.environ.get("QUANT_EXIT_INTEGRATION_DATA") or None
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        cfg = load_experiment_config(exp)
+        loader = make_loader(cfg, split="test", data_dir=data_dir,
+                             batch_size=16, num_workers=0,
+                             max_samples=32, seed=0)
+        inputs, _ = next(iter(loader))
+        inputs = inputs.to(device)
+
+        full = load_quant_checkpoint(ckpt, map_location=device, streaming=False)
+        full.eval(); full.set_quantization(True); full.set_observing(False)
+        full.prepare_for_inference()
+
+        stream = load_quant_checkpoint(ckpt, map_location=device, streaming=True)
+        stream.eval(); stream.set_quantization(True); stream.set_observing(False)
+        stream.prepare_for_inference()
+        stream.enable_streaming(debug=True)
+
+        with deterministic_quant_inference():
+            with torch.no_grad():
+                ref = full(inputs)
+                rag, info = stream.forward_stream_ragged(inputs, sync_every=8)
+
+        diff = (ref - rag).abs().max().item()
+        self.assertLess(diff, 1e-5, f"full vs streaming max|d|={diff}")
+        self.assertTrue(bool((ref.argmax(1) == rag.argmax(1)).all()))
+        self.assertTrue(bool((info["stop_step"] == inputs.size(1) - 1).all()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

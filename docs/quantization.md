@@ -317,5 +317,6 @@ python scripts/quant/quant_exit_eval.py \
     --split test
 ```
 
-限制：流式模式不支持 `segment_bits`，只支持 `calibration="static"`；详见
-[docs/quant_early_exit.md](quant_early_exit.md)。
+限制：流式模式不支持 `segment_bits`，只支持 `calibration="static"`；full 与
+streaming 的逐比特对齐需要 `deterministic_quant_inference()`（关闭 cudnn TF32）。
+详见 [docs/quant_early_exit.md](quant_early_exit.md)。

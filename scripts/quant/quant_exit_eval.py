@@ -34,7 +34,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from quant.data import load_experiment_config, make_loader  # noqa: E402
-from quant.runtime import load_quant_exit_model  # noqa: E402
+from quant.runtime import deterministic_quant_inference, load_quant_exit_model  # noqa: E402
 
 
 def parse_args():
@@ -59,6 +59,9 @@ def parse_args():
                         help="策略参数 JSON（canonical 键，见 early_exit/config.py）")
     parser.add_argument("--sync-every", type=int, default=8,
                         help="ragged batching 每 k 步同步一次（>1 摊薄同步开销）")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="关闭 cudnn/matmul TF32，使 full 与 streaming 逐比特对齐"
+                             "（复现既有默认 TF32 口径时不要加）")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 路径（目录形式时写入 quant_exit_<split>.json）")
@@ -93,8 +96,9 @@ def main():
         out_dir = args.out if os.path.isdir(args.out) else None
         if out_dir is None:
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    payload = model.evaluate(loader, split=args.split,
-                             sync_every=args.sync_every, out_dir=out_dir)
+    with deterministic_quant_inference(args.deterministic):
+        payload = model.evaluate(loader, split=args.split,
+                                 sync_every=args.sync_every, out_dir=out_dir)
 
     s = payload["streaming"]
     print("\n" + "=" * 96)
