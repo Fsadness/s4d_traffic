@@ -40,11 +40,16 @@ class TrueQuantTest(unittest.TestCase):
         model, x = _calibrated(use_qgelu)
         with torch.no_grad():
             fake = model(x)
+        model.enable_streaming(early_stop_strategy=None, debug=False)
+        with torch.no_grad():
             fake_step = model.forward_step_logits(x)
+        model.streaming = False
         to_true_quant(model)
         self.assertTrue(is_true_quant(model))
         with torch.no_grad():
             true = model(x)
+        model.enable_streaming(early_stop_strategy=None, debug=False)
+        with torch.no_grad():
             true_step = model.forward_step_logits(x)
         self.assertEqual(tuple(true.shape), tuple(fake.shape))
         max_diff = float((true - fake).abs().max())
