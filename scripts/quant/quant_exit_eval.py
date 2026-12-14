@@ -65,6 +65,8 @@ def parse_args():
     parser.add_argument("--trace-replay", action="store_true",
                         help="用 forward_prefix_logits + 离线策略回放（与修改前 "
                              "exit_v3/quant_exit_20261212 同口径）；默认走 streaming")
+    parser.add_argument("--trace-fp32", action="store_true",
+                        help="trace replay 时不做 fp16 轨迹舍入（默认与旧评估一致：fp16）")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 路径（目录形式时写入 quant_exit_<split>.json）")
@@ -101,7 +103,10 @@ def main():
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with deterministic_quant_inference(args.deterministic):
         if args.trace_replay:
-            payload = model.evaluate_trace(loader, split=args.split, out_dir=out_dir)
+            payload = model.evaluate_trace(
+                loader, split=args.split, out_dir=out_dir,
+                fp16_trace=not args.trace_fp32,
+            )
         else:
             payload = model.evaluate(loader, split=args.split,
                                      sync_every=args.sync_every, out_dir=out_dir)

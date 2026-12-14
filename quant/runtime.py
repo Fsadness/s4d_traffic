@@ -219,7 +219,8 @@ class QuantExitModel:
         return payload
 
     @torch.no_grad()
-    def evaluate_trace(self, loader, split="test", out_dir=None):
+    def evaluate_trace(self, loader, split="test", out_dir=None,
+                       fp16_trace: bool = True):
         """离线 trace replay 口径：与修改前的 `exit_v3/quant_exit_20261212` 一致。
 
         流程：`forward_prefix_logits` 生成 (B,L,d_output) 轨迹 → 逐位置
@@ -229,7 +230,11 @@ class QuantExitModel:
         - 因此能在新代码里**精确复现旧评估**（同 TF32 设置下逐行一致），
           而 streaming 是部署路径，存在 ~1e-6 的累积顺序差异 + 量化边界放大。
 
-        适合：复现论文/旧报告表格、对比“离线轨迹 vs 在线递推”的差距。
+        适合：复现论文/旧报告表格、对比“离线轨迹 vs 在线推递”的差距。
+
+        `fp16_trace=True`（默认）会像旧 `dump_split` 一样把 conf/margin 存成
+        fp16 再回放——旧 `exit_v3/quant_exit_20261212` 的结果正是基于 fp16 轨迹；
+        设为 False 可评估“全精度轨迹回放”的效果。
         """
         use_cuda = str(self.device).startswith("cuda")
         conf_l, margin_l, pred_l, corr_l = [], [], [], []
@@ -255,6 +260,10 @@ class QuantExitModel:
 
         conf = torch.cat(conf_l).to(self.device)
         margin = torch.cat(margin_l).to(self.device)
+        if fp16_trace:
+            # 与旧 dump_split 对齐：轨迹落盘为 fp16
+            conf = conf.half().float()
+            margin = margin.half().float()
         pred = torch.cat(pred_l).to(self.device)
         correct = torch.cat(corr_l).to(self.device)
         L = int(conf.size(1))
