@@ -122,7 +122,8 @@ def parity_check(payload, policy, batches, device):
     for i in range(x.shape[0]):
         f, info = x1.predict(x[i:i + 1])
         finals.append(f)
-        stops.append(int(info["steps"].item()))
+        s = info["steps"]
+        stops.append(int(s) if not torch.is_tensor(s) else int(s.item()))
     f8, info8 = bucket.predict(x)
     fd = float((torch.cat(finals) - f8).abs().max().item())
     s8 = [int(v) for v in info8["steps"].tolist()]
