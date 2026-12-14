@@ -489,6 +489,16 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 
 详见 [docs/b2_full_model.md](docs/b2_full_model.md)。
 
+### Phase B3：CUDA Graph + chunked early-exit
+
+- B2 整模型 CUDA Graph（B=1/8/32）：B=1 **0.58 ms/批**、B=8 1.20 ms/批、
+  B=32 5.37 ms/批；int8 graph ≈ fp32_fake graph（1.03—1.06×）。
+- chunked early-exit 原型（test 全量，chunk=16）：int8 exit_acc 93.90%、Δ−0.36pp、
+  mean steps 166.4、work 52.0%；功能可用，但墙钟（6.5 ms/样本）仍慢于整模型
+  graph（0.168 ms/样本），bucket/warp 级 GPU 策略尚未实现。
+
+详见 [docs/b3_graph_early_exit.md](docs/b3_graph_early_exit.md)。
+
 ---
 
 ## 量化（可选）
@@ -579,6 +589,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/true_quant.md       # INT8 true-quant 推理（Phase A）说明
 ├── docs/int_kernel_b01.md   # Phase B B0/B1 persistent kernel
 ├── docs/b2_full_model.md    # Phase B2 整模型接入
+├── docs/b3_graph_early_exit.md  # Phase B3 CUDA Graph + chunked early-exit
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
