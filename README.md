@@ -572,6 +572,17 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
   [docs/b6_bucket_chunk_all.md](docs/b6_bucket_chunk_all.md) 与
   [docs/b6_results.md](docs/b6_results.md)。
 
+### Phase B7：全量 test 的 noearly / conf-static 与 quant 时延比
+
+- 范围：CIC + Android × {packet, compressed} × FP-fast + (PTQ-W4A6, PTQ-INT8,
+  QAT-W4A6) × {fakequant, truequant}，B=1/8/32，**test 全量**；
+- FP 使用 **FP-fast（CUDA Graph bucket/chunk）**，不是默认 FP；noearly 为满 L；
+- 给出每组 acc / 平均退出步数 / 平均单样本时延（3 次全量 pass 中位数），
+  以及 noearly 下 fake/FP、true/FP、true/fake 时延比；
+- PTQ-INT8 true 的 conf-static 为新增 B32 重标定；完整表见
+  [docs/b7_full_test_all_models.md](docs/b7_full_test_all_models.md) 与
+  [docs/b7_full_test.md](docs/b7_full_test.md)。
+
 ---
 
 ## 量化（可选）
@@ -669,6 +680,8 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/b5_packet_early_exit.md  # Phase B5 packet ε=0.5 早退与 batch 1/8/32
 ├── docs/b6_bucket_chunk_all.md  # Phase B6 全策略 bucket chunk 与固定截断
 ├── docs/b6_results.md  # Phase B6 两组延迟对比结果表（自动生成）
+├── docs/b7_full_test_all_models.md  # Phase B7 全量 test / FP-fast / quant 时延比
+├── docs/b7_full_test.md  # Phase B7 逐模型逐 batch 结果表（自动生成）
 ├── docs/fp_fast_bucket.md  # FP-fast batch / bucket CUDA Graph
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
