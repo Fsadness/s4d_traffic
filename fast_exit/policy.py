@@ -55,9 +55,10 @@ def build_host_policy(family, params):
 
 
 class FastExitPolicy:
-    def __init__(self, family, params, device):
+    def __init__(self, family, params, device, batch_size=1):
         self.family = family or "none"
         self.device = device
+        self.batch_size = int(batch_size)
         p = params or {}
         self.patience = int(p.get("patience", p.get("n", 3)))
         self.rho_min = float(p.get("rho_min", 0.10))
@@ -81,10 +82,11 @@ class FastExitPolicy:
         self._t_max = None
         self._L = None
         # 固定 buffer：CUDA Graph 捕获后不能在 reset/step 里重新分配
-        self.stopped = torch.zeros(1, dtype=torch.bool, device=self.device)
-        self.count = torch.zeros(1, dtype=torch.long, device=self.device)
-        self.prev_pred = torch.full((1,), -1, dtype=torch.long, device=self.device)
-        self.stop_step = torch.full((1,), -1, dtype=torch.long, device=self.device)
+        B = self.batch_size
+        self.stopped = torch.zeros(B, dtype=torch.bool, device=self.device)
+        self.count = torch.zeros(B, dtype=torch.long, device=self.device)
+        self.prev_pred = torch.full((B,), -1, dtype=torch.long, device=self.device)
+        self.stop_step = torch.full((B,), -1, dtype=torch.long, device=self.device)
 
     def set_length(self, L):
         self._L = int(L)
@@ -99,6 +101,25 @@ class FastExitPolicy:
         self.count.zero_()
         self.prev_pred.fill_(-1)
         self.stop_step.fill_(-1)
+
+    def compact_(self, keep, n_keep):
+        """把当前 bucket 的 keep 行压到前 n_keep 行（原地，保持 graph buffer 地址）。"""
+        keep = keep.to(device=self.device, dtype=torch.bool)
+        n_keep = int(n_keep)
+        for name in ("stopped", "count", "prev_pred", "stop_step"):
+            t = getattr(self, name)
+            tmp = t[keep].clone()
+            t.zero_()
+            t[:n_keep].copy_(tmp)
+
+    def load_active_from_(self, src, n):
+        """从另一个 bucket 的 policy 复制前 n 个 active 样本（其余清零）。"""
+        n = int(n)
+        for name in ("stopped", "count", "prev_pred", "stop_step"):
+            dst = getattr(self, name)
+            s = getattr(src, name)
+            dst.zero_()
+            dst[:n].copy_(s[:n])
 
     def _threshold(self, t):
         if self.family == "conf-static":

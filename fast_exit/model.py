@@ -17,7 +17,7 @@ FORMAT = "s4d-fast-exit-v1"
 
 
 class FastS4DExitModel(GraphStepper):
-    def __init__(self, payload, device=None, backend=None):
+    def __init__(self, payload, device=None, backend=None, batch_size=1):
         if payload.get("format") != FORMAT:
             raise ValueError(f"unsupported fast model format: {payload.get('format')!r}")
         self.payload = payload
@@ -28,6 +28,7 @@ class FastS4DExitModel(GraphStepper):
         self.d_output = int(self.config["d_output"])
         self.prenorm = bool(self.config.get("prenorm", False))
         self.seq_len = int(self.config.get("seq_len", 0) or 0)
+        self.batch_size = int(batch_size)
 
         p = payload["params"]
         self.encoder_w = self._t(p["encoder_w"])
@@ -40,20 +41,21 @@ class FastS4DExitModel(GraphStepper):
 
         policy_doc = payload.get("exit_policy") or {"family": "none", "params": {}}
         self.policy = FastExitPolicy(policy_doc.get("family", "none"),
-                                     policy_doc.get("params", {}), self.device)
+                                     policy_doc.get("params", {}), self.device,
+                                     batch_size=self.batch_size)
 
         A = self.layers[0]["A_bar"]
         # 每层一个独立的 recurrent state
         self._states = [
-            torch.zeros(1, self.d_model, A.shape[-1], dtype=A.dtype,
+            torch.zeros(self.batch_size, self.d_model, A.shape[-1], dtype=A.dtype,
                         device=self.device)
             for _ in self.layers
         ]
-        self._pool = torch.zeros(1, self.d_model, dtype=self.encoder_w.dtype,
+        self._pool = torch.zeros(self.batch_size, self.d_model, dtype=self.encoder_w.dtype,
                                  device=self.device)
-        self._final = torch.zeros(1, self.d_output, dtype=self.decoder_w.dtype,
+        self._final = torch.zeros(self.batch_size, self.d_output, dtype=self.decoder_w.dtype,
                                   device=self.device)
-        self._x_buf = torch.zeros(1, self.d_input, dtype=self.encoder_w.dtype,
+        self._x_buf = torch.zeros(self.batch_size, self.d_input, dtype=self.encoder_w.dtype,
                                   device=self.device)
         self._step_t = torch.ones(1, dtype=torch.float32, device=self.device)
         self._input_dtype = self.encoder_w.dtype
@@ -75,12 +77,41 @@ class FastS4DExitModel(GraphStepper):
         self._step_t.fill_(1.0)
         self.policy.reset()
 
+    def copy_state_from_(self, src, n):
+        """从另一 batch bucket 的模型复制前 n 个 active 样本的 state/pool/final/policy。"""
+        n = int(n)
+        for dst, s in zip(self._states, src._states):
+            dst.zero_()
+            dst[:n].copy_(s[:n])
+        self._pool.zero_()
+        self._pool[:n].copy_(src._pool[:n])
+        self._final.zero_()
+        self._final[:n].copy_(src._final[:n])
+        self.policy.load_active_from_(src.policy, n)
+
+    def compact_(self, keep, n_keep):
+        """原地压缩当前 bucket 的 active 行；keep 长度 = batch_size。"""
+        keep = keep.to(device=self.device, dtype=torch.bool)
+        n_keep = int(n_keep)
+        for state in self._states:
+            tmp = state[keep].clone()
+            state.zero_()
+            state[:n_keep].copy_(tmp)
+        tmp = self._pool[keep].clone()
+        self._pool.zero_()
+        self._pool[:n_keep].copy_(tmp)
+        tmp = self._final[keep].clone()
+        self._final.zero_()
+        self._final[:n_keep].copy_(tmp)
+        self.policy.compact_(keep, n_keep)
+
     # ------------------------------------------------------------------
     # core step
     # ------------------------------------------------------------------
     def _step_core(self, apply_policy=True):
-        u = F.linear(self._x_buf, self.encoder_w, self.encoder_b)  # (1,H)
-        active = ~self.policy.stopped                               # (1,)
+        B = self.batch_size
+        u = F.linear(self._x_buf, self.encoder_w, self.encoder_b)  # (B,H)
+        active = ~self.policy.stopped                               # (B,)
         for state, layer in zip(self._states, self.layers):
             u_in = u
             z = (F.layer_norm(u_in, (self.d_model,), layer["ln_w"],
@@ -90,8 +121,8 @@ class FastS4DExitModel(GraphStepper):
             # 以降低 1600 步累计的 float32 漂移。
             new_state = state.clone()
             new_state.mul_(layer["A_bar"]).addcmul_(layer["B_bar"], z.unsqueeze(-1))
-            state.copy_(torch.where(active.view(1, 1, 1), new_state, state))
-            y = 2.0 * (layer["C"] * state).sum(dim=-1).real  # (1,H)
+            state.copy_(torch.where(active.view(B, 1, 1), new_state, state))
+            y = 2.0 * (layer["C"] * state).sum(dim=-1).real  # (B,H)
             y.addcmul_(layer["D"], z)
             y = F.gelu(y)
             y = F.linear(y, layer["W"], layer["b"])
@@ -100,15 +131,15 @@ class FastS4DExitModel(GraphStepper):
             if not self.prenorm:
                 u_new = F.layer_norm(u_new, (self.d_model,),
                                      layer["ln_w"], layer["ln_b"], eps=1e-5)
-            u = torch.where(active.view(1, 1), u_new, u_in)
+            u = torch.where(active.view(B, 1), u_new, u_in)
 
         pool_new = self._pool.clone()
         pool_new.add_(u)
-        self._pool.copy_(torch.where(active.view(1, 1), pool_new, self._pool))
+        self._pool.copy_(torch.where(active.view(B, 1), pool_new, self._pool))
         logits = F.linear(self._pool / self._step_t, self.decoder_w, self.decoder_b)
 
         # 先冻结 final（退出时刻语义），再更新 policy
-        self._final.copy_(torch.where(self.policy.stopped.view(1, 1),
+        self._final.copy_(torch.where(self.policy.stopped.view(B, 1),
                                       self._final, logits))
         if apply_policy:
             self.policy.step(logits, self._step_t.long())

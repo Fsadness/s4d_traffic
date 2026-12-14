@@ -3,6 +3,7 @@
 from fast_exit.convert import convert_fast_model
 from fast_exit.batch_bench import bench_batch_graph
 from fast_exit.batch_graph import BatchGraphModel
+from fast_exit.bucket import FastBucketExitModel
 from fast_exit.model import FastS4DExitModel, load_fast_exit_model
 from fast_exit.parity import parity_random, parity_split
 from fast_exit.bench import bench_fast
@@ -21,6 +22,7 @@ __all__ = [
     "parity_split",
     "bench_fast",
     "BatchGraphModel",
+    "FastBucketExitModel",
     "bench_batch_graph",
     "convert_quant_fast_model",
     "load_quant_fast_model",
