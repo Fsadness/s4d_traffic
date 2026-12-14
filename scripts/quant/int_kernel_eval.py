@@ -93,13 +93,16 @@ def safe_fixed_bits(kernel, p):
     """由码值范围/scale 估计 int32 不溢出的最大 F（cap 22）。"""
     qmin, qmax = kernel.q_state.qmin, kernel.q_state.qmax
     zh = p["zh"]
-    hcmax = max(abs(qmin - int(zh.min())), abs(qmax - int(zh.max())))
+    # 逐 head 取最坏：|q - z_h|
+    hcmax = int(torch.maximum((qmin - zh).abs(), (qmax - zh).abs()).max())
     acmax = max(abs(int((p["ar"] - p["za"][:, None]).abs().max())),
                 abs(int((p["ai"] - p["za"][:, None]).abs().max())))
     bcmax = max(abs(int((p["br"] - p["zb"][:, None]).abs().max())),
                 abs(int((p["bi"] - p["zb"][:, None]).abs().max())))
-    ucmax = max(abs(kernel.input_quantizer.qmin - int(p["zu"].max())),
-                abs(kernel.input_quantizer.qmax - int(p["zu"].min())))
+    ucmax = int(torch.maximum(
+        (kernel.input_quantizer.qmin - p["zu"]).abs(),
+        (kernel.input_quantizer.qmax - p["zu"]).abs(),
+    ).max())
     s_a = p["sx"] * 0 + (p["MA"].float() / (1 << 22))
     # 直接用 Q22 的乘子反推 base：MA/2^22 = s_a
     s_b_u_over_h = p["MB"].float() / (1 << 22)
