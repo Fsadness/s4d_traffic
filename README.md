@@ -394,6 +394,38 @@ RTX 3080 实测（ε=0.5，batch=1）：
   所以 pixel 仍追不上 conv；packet 已接近，但还差约 5×。
 - 详细格式、GPU 侧策略、parity 容差与限制见 [docs/fast_exit.md](docs/fast_exit.md)。
 
+### Quant batch=1 fast（fake-quant + CUDA Graph）
+
+同一套 `fast_exit` 运行时已扩展到 **PTQ / QAT 量化模型**：复用
+`QuantS4DClassification` 的量化模块与量化器，状态/池化改为固定 buffer，
+支持 `early-exit` 与 `no-early-exit` 两种模式（与 FP 版相同的 payload/CLI 约定）。
+
+```bash
+# QAT：no early exit / early exit
+python scripts/quant/quant_fast_exit.py convert \
+    --source <exp> --quant-ckpt <quant_best.pth> \
+    --out exports/fast/qat_packet_noexit.pth --no-early-exit --backend cuda_graph --device cuda
+python scripts/quant/quant_fast_exit.py convert \
+    --source <exp> --quant-ckpt <quant_best.pth> --early-exit \
+    --policy-family conf-static --policy-params '{"tau":0.999,"patience":2,"rho_min":0.2}' \
+    --out exports/fast/qat_packet_e.pth --backend cuda_graph --device cuda --verify
+
+# PTQ：从 FP best.pth + ptq_eval JSON 重建（需 valid 校准数据）
+python scripts/quant/quant_fast_exit.py convert \
+    --source <exp> --ptq-json <exp>/quant_gelu/ptq_paper_w4a6.json --ptq-label paper_w4a6 \
+    --data-dir <dataset_root> --early-exit --policy-json exit_policy.json \
+    --out exports/fast/ptq_packet_e.pth --backend cuda_graph --device cuda
+
+python scripts/quant/quant_fast_exit.py parity --fast fast.pth --split valid --max-samples 8 --device cuda
+python scripts/quant/quant_fast_exit.py bench  --fast fast.pth --split valid --max-samples 4 --device cuda
+```
+
+- RTX 3080 / CIC packet QAT-w4a6：fast early-exit **77.6 ms**（132 步）vs eager streaming
+  674.8 ms（**8.7×**）、eager full 1449 ms（**18.7×**）；no-exit 179.9 ms（8.1×/8.8×）。
+- parity：逐 step max\|Δ\| ≈ 1e-6，`stop_step`/预测完全一致。
+- 每步约 0.56 ms（FP fast 约 0.14 ms），差额来自每步状态/激活量化器；详见
+  [docs/quant_fast_exit.md](docs/quant_fast_exit.md)。
+
 ---
 
 ## 量化（可选）
@@ -457,19 +489,26 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 │   ├── runtime.py           # ExitModel + load_exit_model + evaluate
 │   ├── cli.py               # calibrate / show / evaluate / infer / export
 ├── fast_exit/               # batch=1 折叠模型 + CUDA Graph
+│   ├── graph.py             # GraphStepper（FP/quant 共用的 graph 运行时）
 │   ├── model.py             # FastS4DExitModel + load_fast_exit_model
 │   ├── policy.py            # GPU 侧阈值/停止条件
 │   ├── convert.py           # checkpoint/bundle -> 单文件 fast.pth
 │   ├── parity.py            # 逐 step 等价性
-│   └── bench.py             # conv vs eager vs fast
+│   ├── bench.py             # conv vs eager vs fast
+│   ├── quant_model.py       # QuantFastS4DExitModel（fake-quant fast）
+│   ├── quant_convert.py     # PTQ/QAT -> fast_quant.pth
+│   ├── quant_parity.py      # quant fast vs streaming 等价性
+│   └── quant_bench.py       # eager full / eager stream / quant fast
 ├── quant/                   # 量化库（伪量化 / 量化核 / 校准 / QAT / 显存估算）
 ├── scripts/quant/           # 量化入口：ptq_eval / qat_train / diag_components
 ├── scripts/early_exit.py    # 早退标定/打包/评估/推理 CLI
 ├── scripts/fast_exit.py  # batch=1 fast 转换/等价性/延迟 CLI
+├── scripts/quant/quant_fast_exit.py  # fake-quant batch=1 fast CLI
 ├── configs/quant/           # 量化策略文件（含按序列位置分段）
 ├── docs/quantization.md     # 量化实验说明
 ├── docs/early_exit.md       # 早退工程化说明
 ├── docs/fast_exit.md  # batch=1 折叠 + CUDA Graph 说明
+├── docs/quant_fast_exit.md  # fake-quant batch=1 fast 说明
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序

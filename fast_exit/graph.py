@@ -85,6 +85,7 @@ class GraphStepper:
             raise ValueError(f"fast model only supports batch=1, got {tuple(x.shape)}")
         return x.to(device=self.device, dtype=self._input_dtype)
 
+    @torch.no_grad()
     def predict(self, x, sync_every=8):
         """返回 (final_logits, info)；info 含 stop_step / steps / backend。"""
         x = self._as_input(x)
@@ -122,6 +123,7 @@ class GraphStepper:
             "policy": self.policy.describe(),
         }
 
+    @torch.no_grad()
     def step_logits(self, x):
         """逐 step logits（不早退），用于 parity 检查。"""
         x = self._as_input(x)

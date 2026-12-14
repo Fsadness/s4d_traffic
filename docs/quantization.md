@@ -320,3 +320,17 @@ python scripts/quant/quant_exit_eval.py \
 限制：流式模式不支持 `segment_bits`，只支持 `calibration="static"`；full 与
 streaming 的逐比特对齐需要 `deterministic_quant_inference()`（关闭 cudnn TF32）。
 详见 [docs/quant_early_exit.md](quant_early_exit.md)。
+
+### 8.1 batch=1 fast 量化模型（fake-quant + CUDA Graph）
+
+`fast_exit/` 已扩展到 PTQ/QAT 量化模型：复用同一套 `GraphStepper`/`FastExitPolicy`
+与 payload/CLI 约定，支持 early-exit / no-early-exit，batch=1 时相对 eager
+streaming 约 **8.7—9.3×**。入口：
+
+```bash
+python scripts/quant/quant_fast_exit.py convert --source <exp> \
+    --quant-ckpt <quant_best.pth> --no-early-exit \
+    --out exports/fast/qat_noexit.pth --backend cuda_graph --device cuda
+```
+
+详见 [docs/quant_fast_exit.md](quant_fast_exit.md)。
