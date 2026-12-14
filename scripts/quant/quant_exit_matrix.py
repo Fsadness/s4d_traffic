@@ -295,8 +295,8 @@ def pixel_grid(L, grid):
 
 
 def pixel_special(valid, test, L, grid):
-    va = curve_acc(valid["correct"].numpy())
-    ta = curve_acc(test["correct"].numpy())
+    va = curve_acc(valid["correct"].cpu().numpy())
+    ta = curve_acc(test["correct"].cpu().numpy())
     cands = pixel_grid(L, grid)
     idx = np.asarray(cands) - 1
     T = int(cands[int(np.argmax(va[idx]))])
@@ -369,7 +369,7 @@ def run_model(spec, cfg, device, out_dir, args):
                    exp=spec.get("ckpt") or spec.get("ptq_json"))
 
     # prefix acc（test）
-    test_curve = curve_acc(test["correct"].numpy())
+    test_curve = curve_acc(test["correct"].cpu().numpy())
     prefix_rows = []
     for p in PREFIX_POINTS:
         T = max(1, min(L, int(math.ceil(p * L))))
