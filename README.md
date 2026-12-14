@@ -499,6 +499,16 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 
 详见 [docs/b3_graph_early_exit.md](docs/b3_graph_early_exit.md)。
 
+### Phase B4：bucket CUDA Graph 早退
+
+- chunked early-exit 改为 **bucket graph（1..32）+ 向量化 conf-static 策略**：
+  chunk32 墙钟 **6.37 → 0.404 ms/样本（15.8×）**；
+- 与整模型 graph（0.168 ms/样本，B=32）相比：chunk160 0.202 ms（1.20× 慢）、
+  chunk128 0.222 ms、chunk64 0.270 ms；**可行精度下整模型 graph 仍最快**；
+  tau=0.9 可到 0.159 ms 但 acc 崩到 59.4%。
+
+详见 [docs/b4_bucket_graph.md](docs/b4_bucket_graph.md)。
+
 ---
 
 ## 量化（可选）
@@ -590,6 +600,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/int_kernel_b01.md   # Phase B B0/B1 persistent kernel
 ├── docs/b2_full_model.md    # Phase B2 整模型接入
 ├── docs/b3_graph_early_exit.md  # Phase B3 CUDA Graph + chunked early-exit
+├── docs/b4_bucket_graph.md  # Phase B4 bucket CUDA Graph 早退
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
 │   ├── checkpoint.py        # 加载/保存/恢复 + prepare_for_inference 顺序
