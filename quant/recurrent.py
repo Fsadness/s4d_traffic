@@ -468,6 +468,8 @@ class QuantS4DRecurrentKernel(nn.Module):
             "F": F,
             "a_r": a_r_c,
             "a_i": a_i_c,
+            "b_r": b_r_c,
+            "b_i": b_i_c,
             "bsum_r": b_r_c.sum(dim=1),
             "bsum_i": b_i_c.sum(dim=1),
             "c_r": c_r_c,
@@ -513,24 +515,29 @@ class QuantS4DRecurrentKernel(nn.Module):
         """一步真整数递推；返回 (y, new_h_r, new_h_i)。"""
         tq = self._tq
         a_r, a_i = tq["a_r"], tq["a_i"]
+        b_r, b_i = tq["b_r"], tq["b_i"]
         h_r = h_r.to(torch.int64)
         h_i = h_i.to(torch.int64)
 
-        p_r = (a_r.unsqueeze(0) * h_r - a_i.unsqueeze(0) * h_i).sum(dim=-1)
-        p_i = (a_r.unsqueeze(0) * h_i + a_i.unsqueeze(0) * h_r).sum(dim=-1)
+        u_c = (u_codes.to(torch.int64) - tq["z_u"].unsqueeze(0)).unsqueeze(-1)
 
-        u_c = u_codes.to(torch.int64) - tq["z_u"].unsqueeze(0)
-        q_r = u_c * tq["bsum_r"].unsqueeze(0)
-        q_i = u_c * tq["bsum_i"].unsqueeze(0)
+        # 逐状态分量（对角 A/B）：不做 n 维求和；求和只发生在 C 读出
+        xA_r = a_r.unsqueeze(0) * h_r - a_i.unsqueeze(0) * h_i
+        xA_i = a_r.unsqueeze(0) * h_i + a_i.unsqueeze(0) * h_r
+        xB_r = b_r.unsqueeze(0) * u_c
+        xB_i = b_i.unsqueeze(0) * u_c
 
-        num_r = tq["M_A"].unsqueeze(0) * p_r + tq["M_B"].unsqueeze(0) * q_r
-        num_i = tq["M_A"].unsqueeze(0) * p_i + tq["M_B"].unsqueeze(0) * q_i
-        clip = tq["clip"].unsqueeze(0)
+        M_A = tq["M_A"].view(1, -1, 1)
+        M_B = tq["M_B"].view(1, -1, 1)
+        num_r = M_A * xA_r + M_B * xB_r
+        num_i = M_A * xA_i + M_B * xB_i
+        clip = tq["clip"].view(1, -1, 1)
         num_r = torch.clamp(num_r, -clip, clip)
         num_i = torch.clamp(num_i, -clip, clip)
 
-        new_r = self._true_requant(num_r, tq["F"]) + tq["z_h"].unsqueeze(0)
-        new_i = self._true_requant(num_i, tq["F"]) + tq["z_h"].unsqueeze(0)
+        z_h = tq["z_h"].view(1, -1, 1)
+        new_r = self._true_requant(num_r, tq["F"]) + z_h
+        new_i = self._true_requant(num_i, tq["F"]) + z_h
         new_r = torch.clamp(new_r, tq["qmin"], tq["qmax"])
         new_i = torch.clamp(new_i, tq["qmin"], tq["qmax"])
 
