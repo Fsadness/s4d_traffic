@@ -516,8 +516,9 @@ class QuantS4DRecurrentKernel(nn.Module):
         tq = self._tq
         a_r, a_i = tq["a_r"], tq["a_i"]
         b_r, b_i = tq["b_r"], tq["b_i"]
-        h_r = h_r.to(torch.int64)
-        h_i = h_i.to(torch.int64)
+        z_h = tq["z_h"].view(1, -1, 1)
+        h_r = h_r.to(torch.int64) - z_h
+        h_i = h_i.to(torch.int64) - z_h
 
         u_c = (u_codes.to(torch.int64) - tq["z_u"].unsqueeze(0)).unsqueeze(-1)
 
@@ -535,15 +536,14 @@ class QuantS4DRecurrentKernel(nn.Module):
         num_r = torch.clamp(num_r, -clip, clip)
         num_i = torch.clamp(num_i, -clip, clip)
 
-        z_h = tq["z_h"].view(1, -1, 1)
         new_r = self._true_requant(num_r, tq["F"]) + z_h
         new_i = self._true_requant(num_i, tq["F"]) + z_h
         new_r = torch.clamp(new_r, tq["qmin"], tq["qmax"])
         new_i = torch.clamp(new_i, tq["qmin"], tq["qmax"])
 
         # 读出使用更新后的状态（与 fake 路径 y_t = 2Re(C x_t) 一致）
-        dot = (tq["c_r"].unsqueeze(0) * new_r
-               - tq["c_i"].unsqueeze(0) * new_i).sum(dim=-1)
+        dot = (tq["c_r"].unsqueeze(0) * (new_r - z_h)
+               - tq["c_i"].unsqueeze(0) * (new_i - z_h)).sum(dim=-1)
         y = dot.float() * tq["s_y"].unsqueeze(0)
         return y, new_r, new_i
 
