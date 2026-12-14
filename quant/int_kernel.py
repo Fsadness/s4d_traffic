@@ -80,10 +80,14 @@ def fp32_layer(u, ar, ai, br, bi, cr, ci, fake=False,
         zx = torch.zeros(H, dtype=torch.int32, device=u.device)
         qmin = torch.zeros(H, dtype=torch.int32, device=u.device)
         qmax = torch.zeros(H, dtype=torch.int32, device=u.device)
+    # 保持转换后临时张量的引用，避免 ctypes 传参期间被释放
+    ar_t, ai_t = _f32(ar), _f32(ai)
+    br_t, bi_t = _f32(br), _f32(bi)
+    cr_t, ci_t = _f32(cr), _f32(ci)
     err = _lib().s4d_launch_fp32(
         B, H, NH, L, 1 if fake else 0,
-        _ptr(u), _ptr(_f32(ar)), _ptr(_f32(ai)), _ptr(_f32(br)),
-        _ptr(_f32(bi)), _ptr(_f32(cr)), _ptr(_f32(ci)),
+        _ptr(u), _ptr(ar_t), _ptr(ai_t), _ptr(br_t),
+        _ptr(bi_t), _ptr(cr_t), _ptr(ci_t),
         _ptr(sx), _ptr(zx), _ptr(qmin), _ptr(qmax),
         _ptr(out), float(clip), _stream(stream),
     )
@@ -107,16 +111,26 @@ def int8_layer(u_code, ar, ai, br, bi, cr, ci,
     def _f(x):
         return _f32(x).reshape(-1)
 
+    # 保持所有转换后张量存活到 launch 返回
+    u_t = _i8(u_code)
+    ar_t, ai_t = _i8(ar), _i8(ai)
+    br_t, bi_t = _i8(br), _i8(bi)
+    cr_t, ci_t = _i8(cr), _i8(ci)
+    za_t, zb_t, zc_t = _i(za), _i(zb), _i(zc)
+    zh_t, zu_t = _i(zh), _i(zu)
+    ma_t, mb_t = _i(MA), _i(MB)
+    qmn_t, qmx_t = _i(qmin), _i(qmax)
+    sy_t = _f(sy)
     err = _lib().s4d_launch_int8(
         B, H, NH, L, int(F),
-        _ptr(u_code),
-        _ptr(_i8(ar)), _ptr(_i8(ai)), _ptr(_i8(br)),
-        _ptr(_i8(bi)), _ptr(_i8(cr)), _ptr(_i8(ci)),
-        _ptr(_i(za)), _ptr(_i(zb)), _ptr(_i(zc)),
-        _ptr(_i(zh)), _ptr(_i(zu)),
-        _ptr(_i(MA)), _ptr(_i(MB)),
-        _ptr(_i(qmin)), _ptr(_i(qmax)),
-        _ptr(_f(sy)), _ptr(out), _stream(stream),
+        _ptr(u_t),
+        _ptr(ar_t), _ptr(ai_t), _ptr(br_t),
+        _ptr(bi_t), _ptr(cr_t), _ptr(ci_t),
+        _ptr(za_t), _ptr(zb_t), _ptr(zc_t),
+        _ptr(zh_t), _ptr(zu_t),
+        _ptr(ma_t), _ptr(mb_t),
+        _ptr(qmn_t), _ptr(qmx_t),
+        _ptr(sy_t), _ptr(out), _stream(stream),
     )
     if err:
         raise RuntimeError(f"cuda error {err}")
