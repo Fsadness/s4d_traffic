@@ -583,6 +583,15 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
   [docs/b7_full_test_all_models.md](docs/b7_full_test_all_models.md) 与
   [docs/b7_full_test.md](docs/b7_full_test.md)。
 
+### Phase B8：CIC packet 三 seed 的 PTQ 单变量位宽扫描
+
+- 基线为全参数组 **INT16**；分别只改变 A、B、C、D、state x、activation act、
+  other 非 SSM 权重之一，扫描 INT8/6/4/2，其余参数组保持 INT16；
+- 三个训练 seed（0/1/2），同一 512 样本 test 子集、同一 128 样本 valid 校准集；
+  PTQ：per-head、asymmetric、static、percentile=99.999、GELU；
+- 结果给出每组的 3 seed 准确率、均值、min/max（上下限）、均值±std 与相对
+  INT16 基线的配对 Δ；完整表见 [docs/b8_ptq_seed_sweep.md](docs/b8_ptq_seed_sweep.md)。
+
 ---
 
 ## 量化（可选）
@@ -683,6 +692,7 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/b7_full_test_all_models.md  # Phase B7 全量 test / FP-fast / quant 时延比
 ├── docs/b7_full_test.md  # Phase B7 逐模型逐 batch 结果表（自动生成）
 ├── docs/accelerated_inference_report.md  # 加速推理技术报告（FP graph / true quant / bucket early exit）
+├── docs/b8_ptq_seed_sweep.md  # Phase B8 三 seed PTQ 单变量位宽扫描
 ├── docs/fp_fast_bucket.md  # FP-fast batch / bucket CUDA Graph
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
