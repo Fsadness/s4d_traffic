@@ -556,6 +556,22 @@ python scripts/quant/b2_eval.py --source <exp> --quant-ckpt <quant_best.pth> \
 
 详见 [docs/fp_fast_bucket.md](docs/fp_fast_bucket.md)。
 
+### Phase B6：bucket chunk 全策略与固定截断（CIC + Android）
+
+- 5 类自适应（`conf-static / margin-static / combo-static / conf-annealed /
+  conf-3stage`）统一接入共享 chunk 策略引擎；自适应均带预热门控前缀图；
+  默认 `chunk=32`；FP-fast 与 quant-fake/quant-true 均支持；
+- 固定截断按“截断到 T + `family=none`”走 noearly bucket chunk：FP/quant-true
+  全量 noearly 与标定期望 0.00pp 偏差，quant-fake 功能全兼容但有 3 个
+  0.6–0.8pp 的 kernel 路径差异；quant pixel 只做特殊固定截断（`T*`）；
+- 复用：FP 5 类/quant-fake 5 类与截断用旧标定；FP 截断由旧 FP trace 补 T；
+  quant-true 全部按 B32 chunk 轨迹重标定（TF32 下 true 轨迹有 batch 相关内容，
+  选用 B32 与运行时 full 对齐）；
+- 最终只报两组延迟（test 子集，3 次重复中位数，B=1/8/32）：标定最优自适应
+  vs full；conf-static + 固定截断 vs full。完整数值和注意点见
+  [docs/b6_bucket_chunk_all.md](docs/b6_bucket_chunk_all.md) 与
+  [docs/b6_results.md](docs/b6_results.md)。
+
 ---
 
 ## 量化（可选）
@@ -651,6 +667,8 @@ python scripts/quant/qat_train.py --ckpt-dir <exp_dir> \
 ├── docs/b3_graph_early_exit.md  # Phase B3 CUDA Graph + chunked early-exit
 ├── docs/b4_bucket_graph.md  # Phase B4 bucket CUDA Graph 早退
 ├── docs/b5_packet_early_exit.md  # Phase B5 packet ε=0.5 早退与 batch 1/8/32
+├── docs/b6_bucket_chunk_all.md  # Phase B6 全策略 bucket chunk 与固定截断
+├── docs/b6_results.md  # Phase B6 两组延迟对比结果表（自动生成）
 ├── docs/fp_fast_bucket.md  # FP-fast batch / bucket CUDA Graph
 ├── engine/
 │   ├── trainer.py           # 唯一训练循环（train/eval/早停/保存）
