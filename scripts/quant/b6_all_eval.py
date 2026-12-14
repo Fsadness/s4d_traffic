@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import statistics
 import sys
 import time
 
@@ -90,7 +91,8 @@ def build_quant(ds, structure, kind, device, data_dir):
 
 
 @torch.no_grad()
-def _measure_quant(engine, xs, family, params, chunk, trunc_T=None):
+def _measure_quant(engine, xs, family, params, chunk, trunc_T=None,
+                   repeats=3):
     def run(x):
         if trunc_T is not None:
             x = x[:, :trunc_T].contiguous()
@@ -99,13 +101,15 @@ def _measure_quant(engine, xs, family, params, chunk, trunc_T=None):
 
     run(xs[0])
     torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for x in xs:
-        run(x)
-    torch.cuda.synchronize()
-    dt = time.perf_counter() - t0
     n = sum(x.shape[0] for x in xs)
-    return dt * 1000.0 / max(n, 1)
+    ts = []
+    for _ in range(int(repeats)):
+        t0 = time.perf_counter()
+        for x in xs:
+            run(x)
+        torch.cuda.synchronize()
+        ts.append((time.perf_counter() - t0) * 1000.0 / max(n, 1))
+    return statistics.median(ts)
 
 
 @torch.no_grad()
@@ -125,7 +129,7 @@ def _full_quant(engine, batches, family, params, chunk, trunc_T=None):
 
 
 @torch.no_grad()
-def _measure_fp(engine, xs, trunc_T=None):
+def _measure_fp(engine, xs, trunc_T=None, repeats=3):
     def run(x):
         if trunc_T is not None:
             x = x[:, :trunc_T].contiguous()
@@ -133,13 +137,15 @@ def _measure_fp(engine, xs, trunc_T=None):
 
     run(xs[0])
     torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for x in xs:
-        run(x)
-    torch.cuda.synchronize()
-    dt = time.perf_counter() - t0
     n = sum(x.shape[0] for x in xs)
-    return dt * 1000.0 / max(n, 1)
+    ts = []
+    for _ in range(int(repeats)):
+        t0 = time.perf_counter()
+        for x in xs:
+            run(x)
+        torch.cuda.synchronize()
+        ts.append((time.perf_counter() - t0) * 1000.0 / max(n, 1))
+    return statistics.median(ts)
 
 
 @torch.no_grad()
@@ -167,6 +173,8 @@ def main():
     ap.add_argument("--packet-latency-samples", type=int, default=512)
     ap.add_argument("--pixel-latency-samples", type=int, default=256)
     ap.add_argument("--full-eval", type=int, default=1)
+    ap.add_argument("--repeats", type=int, default=3,
+                    help="时延重复次数；取中位数（与之前实验一致）")
     ap.add_argument("--only", default="",
                     help="只跑包含该子串的 scenario-dataset-structure（调试）")
     ap.add_argument("--out", default="/root/tq_probe/b6_runtime.json")
@@ -289,7 +297,8 @@ def main():
                     for B in bs:
                         xs = lat_batches(ds, structure, B)
                         lat[str(B)] = round(_measure_fp(
-                            engine, xs, trunc_T=T), 4)
+                            engine, xs, trunc_T=T,
+                            repeats=args.repeats), 4)
                     full = None
                     if args.full_eval:
                         batches, ys = full_batches(ds, structure)
@@ -307,7 +316,8 @@ def main():
                     for B in bs:
                         xs = lat_batches(ds, structure, B)
                         lat[str(B)] = round(_measure_quant(
-                            engine, xs, fam, params, chunk, trunc_T=T), 4)
+                            engine, xs, fam, params, chunk, trunc_T=T,
+                            repeats=args.repeats), 4)
                     full = None
                     if args.full_eval:
                         batches, ys = full_batches(ds, structure)
@@ -366,7 +376,8 @@ def main():
                 for B in bs:
                     xs = lat_batches(ds, "pixel", B)
                     lat[str(B)] = round(_measure_quant(
-                        engine, xs, "none", {}, chunk, trunc_T=T), 4)
+                        engine, xs, "none", {}, chunk, trunc_T=T,
+                        repeats=args.repeats), 4)
                 full = None
                 if args.full_eval:
                     batches, ys = full_batches(ds, "pixel")
