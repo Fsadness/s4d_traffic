@@ -166,3 +166,52 @@ def plan_chunk(logits, t0, L, family, params, state):
         "count": count_next,
         "prev_pred": prev_pred_next,
     }
+
+
+def family_grids():
+    """与 quant_exit_matrix 同网格的 5 类自适应策略候选。"""
+    from policies.conf_step_exit import (
+        AnnealedConfidenceStepExit, ComboStepExit, MarginStepExit,
+        StaticConfidenceStepExit, ThreeStageExit,
+    )
+    rho_grid = (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80)
+    conf, margin, combo, anneal, three = [], [], [], [], []
+    for tau in (0.90, 0.95, 0.98, 0.99, 0.995, 0.999, 0.9995):
+        for n in (1, 2, 3, 5):
+            for r in rho_grid:
+                conf.append(StaticConfidenceStepExit(tau=tau, patience=n,
+                                                     rho_min=r))
+    for tm in (0.5, 0.6, 0.7, 0.8, 0.9, 0.95):
+        for n in (1, 2, 3, 5):
+            for r in rho_grid:
+                margin.append(MarginStepExit(tau_margin=tm, patience=n,
+                                             rho_min=r))
+    for tc in (0.98, 0.99):
+        for tm in (0.7, 0.8, 0.9):
+            for n in (2, 3, 5):
+                for r in (0.20, 0.40, 0.60):
+                    for s in (False, True):
+                        combo.append(ComboStepExit(tau_conf=tc,
+                                                   tau_margin=tm,
+                                                   patience=n, rho_min=r,
+                                                   require_stable_pred=s))
+    for hi in (0.99, 0.999, 0.9995):
+        for lo in (0.90, 0.95, 0.98):
+            for g in (0.5, 1.0, 2.0):
+                for n in (2, 3):
+                    for r in (0.20, 0.40, 0.60, 0.70):
+                        anneal.append(AnnealedConfidenceStepExit(
+                            tau_hi=hi, tau_lo=lo, gamma=g, patience=n,
+                            rho_min=r))
+    for tau in ((0.999, 0.99, 0.95), (0.999, 0.98, 0.90),
+                (0.995, 0.98, 0.90)):
+        for ns in ((5, 3, 2), (5, 3, 1), (3, 2, 1)):
+            for b in ((0.30, 0.60), (0.40, 0.75)):
+                for r in (0.20, 0.40, 0.50, 0.60):
+                    three.append(ThreeStageExit(
+                        tau1=tau[0], tau2=tau[1], tau3=tau[2],
+                        n1=ns[0], n2=ns[1], n3=ns[2],
+                        b1=b[0], b2=b[1], rho_min=r))
+    return {"conf-static": conf, "margin-static": margin,
+            "combo-static": combo, "conf-annealed": anneal,
+            "conf-3stage": three}
