@@ -24,6 +24,9 @@ if ROOT not in sys.path:
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
+from early_exit.config import policy_from_params  # noqa: E402
+from policies.conf_step_exit import simulate_exit_fast  # noqa: E402
+
 EPS = 0.5
 FRACS = tuple(round(0.10 + 0.01 * i, 2) for i in range(90))
 DS_MAP = {"CICIoT2022": "CIC", "CrossPlatform-Android": "AND"}
@@ -83,6 +86,37 @@ def _trunc_fp(ds, structure, L):
             "valid": best["valid"], "test": best["test"]}
 
 
+def _fp_valid_metrics(ds, structure, L):
+    base = os.path.join(FP_TRACE_ROOT,
+                        "CICIoT2022" if ds == "CIC" else "CrossPlatform-Android",
+                        "pixel" if structure == "pixel" else
+                        ("packet" if structure == "packet"
+                         else "log_compressed_packet"), "seed0")
+    va = np.load(os.path.join(base, "valid.npz"))
+    return {
+        "conf": torch.as_tensor(va["conf"]),
+        "margin": torch.as_tensor(va["margin"]),
+        "pred": torch.as_tensor(va["pred"]),
+        "correct": torch.as_tensor(va["correct"]),
+    }
+
+
+def _valid_from_exits(exits, tr, L):
+    ar = torch.arange(tr["correct"].shape[0])
+    idx = (exits - 1).long()
+    full = float(tr["correct"][:, -1].float().mean() * 100)
+    acc = float(tr["correct"][ar, idx].float().mean() * 100)
+    steps = exits.float()
+    return {
+        "full_acc": round(full, 4), "acc": round(acc, 4),
+        "delta": round(full - acc, 4),
+        "mean_steps": round(float(steps.mean()), 4),
+        "p95": round(float(torch.quantile(steps, 0.95)), 4),
+        "work_pct": round(100.0 * float(steps.mean()) / L, 4),
+        "feasible": bool(full - acc <= EPS + 1e-9),
+    }
+
+
 def load_fp():
     rows = list(csv.DictReader(open(FP_GRID, encoding="utf-8-sig")))
     out = {}
@@ -106,6 +140,13 @@ def load_fp():
         for structure in out[ds]:
             L = out[ds][structure]["L"]
             out[ds][structure]["trunc"] = _trunc_fp(ds, structure, L)
+            tr = _fp_valid_metrics(ds, structure, L)
+            for fam, val in out[ds][structure]["families"].items():
+                pol = policy_from_params(fam, val["params"])
+                exits, _ = simulate_exit_fast(
+                    pol, tr["conf"], tr["margin"], tr["pred"], L)
+                vm = _valid_from_exits(exits, tr, L)
+                out[ds][structure]["families"][fam]["valid"] = vm
     return out
 
 
@@ -138,6 +179,8 @@ def load_fake():
                 "T": int(p["T"]), "frac": float(p.get("frac", 0.0)),
                 "feasible": bool(int(r["feasible"])),
                 "valid": {"delta": round(float(r["valid_delta"]), 4),
+                          "mean_steps": round(float(r["valid_mean_steps"]), 4),
+                          "p95": round(float(r["valid_p95"]), 4),
                           "feasible": bool(int(r["feasible"]))},
                 "test": _fake_test(r),
             }
@@ -146,6 +189,8 @@ def load_fake():
             d["families"][r["strategy"]] = {
                 "params": json.loads(r["params"]),
                 "valid": {"delta": round(float(r["valid_delta"]), 4),
+                          "mean_steps": round(float(r["valid_mean_steps"]), 4),
+                          "p95": round(float(r["valid_p95"]), 4),
                           "feasible": bool(int(r["feasible"]))},
                 "test": _fake_test(r),
             }
@@ -192,6 +237,30 @@ def load_true(path):
     return out, pixel
 
 
+def add_best(entry):
+    fams = entry.get("families") or {}
+    if not fams:
+        return
+    rows = list(fams.items())
+    feas = [(f, v) for f, v in rows
+            if v["valid"].get("delta", 1e9) <= EPS + 1e-9]
+    if feas:
+        best_f, best_v = min(
+            feas, key=lambda z: (z[1]["valid"].get("mean_steps", 1e9),
+                                 z[1]["valid"].get("p95", 1e9)))
+        feasible = True
+    else:
+        best_f, best_v = min(
+            rows, key=lambda z: (z[1]["valid"].get("delta", 1e9),
+                                 z[1]["valid"].get("mean_steps", 1e9)))
+        feasible = False
+    entry["best"] = {
+        "family": best_f, "params": best_v["params"],
+        "valid": best_v["valid"], "test": best_v["test"],
+        "feasible": feasible,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--true-calib", default=TRUE_CALIB)
@@ -201,6 +270,17 @@ def main():
     fake = load_fake()
     pixel_fake = load_fake_pixel()
     true, pixel_true = load_true(args.true_calib)
+    for ds in fp:
+        for st in fp[ds]:
+            add_best(fp[ds][st])
+    for kind in fake:
+        for ds in fake[kind]:
+            for st in fake[kind][ds]:
+                add_best(fake[kind][ds][st])
+    for kind in true:
+        for ds in true[kind]:
+            for st in true[kind][ds]:
+                add_best(true[kind][ds][st])
     res = {"eps": EPS, "FP": fp, "quant_fake": fake,
            "quant_true": true,
            "pixel_special_fake": pixel_fake,
