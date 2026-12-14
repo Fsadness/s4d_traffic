@@ -86,7 +86,9 @@ python scripts/quant/quant_exit_eval.py \
   最后一轮的 logits；
 - **full 基线**：`forward_step_logits(x)[:, -1]`，即同一权重的逐步全长递推；
 - **ragged batching**：`sync_every>1` 时每 k 步才做一次 device→host 同步与压缩，
-  摊薄同步开销（代价是最多多算 k-1 步）；
+  摊薄同步开销（代价是最多多算 k-1 步）；注意**平均步数下降 ≠ 延迟下降**：
+  ragged 循环以“最慢样本”为准，只要还有样本走满 L，墙钟时间就是 L 步，
+  因此部署时应同时看 `p95_steps`（`evaluate` 已输出）；
 - **精度口径**：与 `quant/evaluate.py` 一致（量化开启、静态校准、eval 模式）；
 - **策略复用**：`policies/` 里的 `none / conf-static / margin-static / combo-static /
   conf-annealed / conf-3stage` 直接可用，无需针对量化改造。

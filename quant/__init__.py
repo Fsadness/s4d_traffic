@@ -22,6 +22,7 @@
         qat.py          QAT 微调（STE + 梯度裁剪 + 三种参数化）
         memory.py       量化后权重/状态显存估算（考虑分段后的平均状态位宽）
         cli.py          脚本共用的量化参数与策略构造
+        runtime.py      量化模型流式推理/提前退出运行时（QuantExitModel）
         repo.py         定位仓库根目录
 """
 
