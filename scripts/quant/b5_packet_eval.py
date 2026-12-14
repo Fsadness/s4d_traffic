@@ -25,6 +25,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import torch  # noqa: E402
+torch.multiprocessing.set_sharing_strategy("file_system")
 
 from fast_exit.convert import build_source_model  # noqa: E402
 from fast_exit.quant_convert import build_quant_source_model  # noqa: E402
@@ -221,7 +222,7 @@ def runtime_fp(model, params, batches, labels=None, sync_every=8):
 
 def latency_batches(cfg, split, data_dir, B, max_samples, seed=0):
     loader = make_loader(cfg, split=split, data_dir=data_dir, batch_size=B,
-                         num_workers=2, max_samples=max_samples, seed=seed)
+                         num_workers=0, max_samples=max_samples, seed=seed)
     xs, ys = [], []
     for x, y in loader:
         xs.append(x)
