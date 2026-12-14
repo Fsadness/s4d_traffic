@@ -144,6 +144,57 @@ __global__ void layer_int8_kernel(
   }
 }
 
+// 优化版：把 per-head 乘子/零点折叠进权重（ae=MA*(a-za), be=MB*(b-zb),
+// bb=-be*zu, cc=c-zc），循环内只需 3 次 IMAD 做状态更新 + 2 次做读出。
+__global__ void layer_int8_opt_kernel(
+    const int8_t* __restrict__ ucode,     // (B,H,L) raw codes
+    const int* __restrict__ aer, const int* __restrict__ aei,
+    const int* __restrict__ ber, const int* __restrict__ bei,
+    const int* __restrict__ bbr, const int* __restrict__ bbi,
+    const int* __restrict__ ccr, const int* __restrict__ cci,
+    const int* __restrict__ zh, const int* __restrict__ qmin,
+    const int* __restrict__ qmax, const float* __restrict__ sy,
+    float* __restrict__ out,
+    int B, int H, int NH, int L, int F) {
+  int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  int lane = threadIdx.x & 31;
+  if (warp >= B * H) return;
+  int b = warp / H;
+  int h = warp % H;
+  int n = lane;
+  bool valid = (n < NH);
+  int ar_e = 0, ai_e = 0, br_e = 0, bi_e = 0;
+  int bb_r = 0, bb_i = 0, c_r = 0, c_i = 0;
+  if (valid) {
+    int idx = h * NH + n;
+    ar_e = aer[idx]; ai_e = aei[idx];
+    br_e = ber[idx]; bi_e = bei[idx];
+    bb_r = bbr[idx]; bb_i = bbi[idx];
+    c_r = ccr[idx]; c_i = cci[idx];
+  }
+  const int zhh = zh[h];
+  const int qmn = qmin[h];
+  const int qmx = qmax[h];
+  const int half = 1 << (F - 1);
+  int hr = 0, hi = 0;
+  const long base = (long)(b * H + h) * L;
+  for (int t = 0; t < L; ++t) {
+    int uc = (int)ucode[base + t];
+    int numr = ar_e * hr - ai_e * hi + br_e * uc + bb_r;
+    int numi = ar_e * hi + ai_e * hr + bi_e * uc + bb_i;
+    int qr = (numr + half) >> F;
+    int qi = (numi + half) >> F;
+    qr = max(qmn, min(qmx, qr + zhh));
+    qi = max(qmn, min(qmx, qi + zhh));
+    hr = qr - zhh;
+    hi = qi - zhh;
+    int yv = valid ? (c_r * hr - c_i * hi) : 0;
+    for (int off = 16; off > 0; off >>= 1)
+      yv += __shfl_down_sync(0xffffffffu, yv, off);
+    if (lane == 0) out[base + t] = 2.f * (float)yv * sy[h];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // C ABI launchers（供 ctypes 调用；stream 传 cudaStream_t 指针）
 // ---------------------------------------------------------------------------
@@ -189,5 +240,25 @@ extern "C" int s4d_launch_int8(
   layer_int8_kernel<<<blocks, threads, 0, st>>>(
       ucode, ar, ai, br, bi, cr, ci, za, zb, zc, zh, zu, MA, MB,
       qmin, qmax, sy, out, B, H, NH, L, F);
+  return (int)cudaGetLastError();
+}
+
+extern "C" int s4d_launch_int8_opt(
+    int B, int H, int NH, int L, int F,
+    const int8_t* ucode,
+    const int* aer, const int* aei,
+    const int* ber, const int* bei,
+    const int* bbr, const int* bbi,
+    const int* ccr, const int* cci,
+    const int* zh, const int* qmin, const int* qmax,
+    const float* sy, float* out, void* stream) {
+  if (NH > 32) return 1;
+  int warps = B * H;
+  int threads = 128;
+  int blocks = (warps * 32 + threads - 1) / threads;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  layer_int8_opt_kernel<<<blocks, threads, 0, st>>>(
+      ucode, aer, aei, ber, bei, bbr, bbi, ccr, cci,
+      zh, qmin, qmax, sy, out, B, H, NH, L, F);
   return (int)cudaGetLastError();
 }

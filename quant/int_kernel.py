@@ -36,6 +36,11 @@ def _lib():
         P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
     ]
     lib.s4d_launch_int8.restype = I
+    lib.s4d_launch_int8_opt.argtypes = [
+        I, I, I, I, I,
+        P, P, P, P, P, P, P, P, P, P, P, P, P, P, P,
+    ]
+    lib.s4d_launch_int8_opt.restype = I
     _LIB = lib
     return lib
 
@@ -130,6 +135,42 @@ def int8_layer(u_code, ar, ai, br, bi, cr, ci,
         _ptr(zh_t), _ptr(zu_t),
         _ptr(ma_t), _ptr(mb_t),
         _ptr(qmn_t), _ptr(qmx_t),
+        _ptr(sy_t), _ptr(out), _stream(stream),
+    )
+    if err:
+        raise RuntimeError(f"cuda error {err}")
+    return out
+
+
+def int8_layer_opt(u_code, aer, aei, ber, bei, bbr, bbi, ccr, cci,
+                   zh, qmin, qmax, sy, F, stream=None):
+    """优化版 int8 递推：有效权重/零点已折叠（见 int_kernel.cu）。"""
+    u_code = _i8(u_code)
+    B, H, L = u_code.shape
+    NH = aer.shape[1]
+    out = torch.empty(B, H, L, dtype=torch.float32, device=u_code.device)
+    keep = []
+
+    def i32(x):
+        t = _i32(x).reshape(-1)
+        keep.append(t)
+        return t
+
+    def p32(x):
+        t = _i32(x).reshape(-1)
+        keep.append(t)
+        return _ptr(t)
+
+    u_t = _i8(u_code)
+    keep.append(u_t)
+    zh_t, qmn_t, qmx_t = i32(zh), i32(qmin), i32(qmax)
+    sy_t = _f32(sy).reshape(-1); keep.append(sy_t)
+    err = _lib().s4d_launch_int8_opt(
+        B, H, NH, L, int(F),
+        _ptr(u_t),
+        p32(aer), p32(aei), p32(ber), p32(bei),
+        p32(bbr), p32(bbi), p32(ccr), p32(cci),
+        _ptr(zh_t), _ptr(qmn_t), _ptr(qmx_t),
         _ptr(sy_t), _ptr(out), _stream(stream),
     )
     if err:

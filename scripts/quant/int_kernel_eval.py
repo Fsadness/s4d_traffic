@@ -26,7 +26,7 @@ import torch  # noqa: E402
 
 from fast_exit.quant_convert import build_quant_source_model  # noqa: E402
 from quant.data import load_experiment_config, make_loader  # noqa: E402
-from quant.int_kernel import fp32_layer, int8_layer  # noqa: E402
+from quant.int_kernel import fp32_layer, int8_layer, int8_layer_opt  # noqa: E402
 from quant.model import load_quant_checkpoint  # noqa: E402
 
 
@@ -69,6 +69,23 @@ def layer_params(kernel, F):
     ma = torch.round(s_a * twoF).to(torch.int64)
     mb = torch.round(s_b * s_u / s_h * twoF).to(torch.int64)
     sy = 2.0 * s_c * s_h
+    # 有效权重折叠：ae = MA*(a-za), be = MB*(b-zb), bb = -be*zu, cc = c-zc
+    ar_c = ar.to(torch.int64) - z_a[:, None]
+    ai_c = ai.to(torch.int64) - z_a[:, None]
+    br_c = br.to(torch.int64) - z_b[:, None]
+    bi_c = bi.to(torch.int64) - z_b[:, None]
+    cr_c = cr.to(torch.int64) - z_c[:, None]
+    ci_c = ci.to(torch.int64) - z_c[:, None]
+    aef = {
+        "aer": (ma[:, None] * ar_c).to(torch.int32),
+        "aei": (ma[:, None] * ai_c).to(torch.int32),
+        "ber": (mb[:, None] * br_c).to(torch.int32),
+        "bei": (mb[:, None] * bi_c).to(torch.int32),
+        "bbr": (-(mb[:, None] * br_c) * z_u[:, None]).to(torch.int32),
+        "bbi": (-(mb[:, None] * bi_c) * z_u[:, None]).to(torch.int32),
+        "ccr": cr_c.to(torch.int32),
+        "cci": ci_c.to(torch.int32),
+    }
     return {
         # FP 权重（dequant）
         "arf": A_q.real.contiguous(), "aif": A_q.imag.contiguous(),
@@ -86,6 +103,7 @@ def layer_params(kernel, F):
         "sy": sy,
         # fp fake state quant
         "sx": s_h, "zx": z_h,
+        **aef,
     }
 
 
@@ -270,10 +288,16 @@ def main():
                           p0["cr"], p0["ci"], p0["za"], p0["zb"], p0["zc"],
                           p0["zh"], p0["zu"], p0["MA"], p0["MB"],
                           p0["qmin"], p0["qmax"], p0["sy"], F)
+        y_i8_opt = int8_layer_opt(
+            uc0, p0["aer"], p0["aei"], p0["ber"], p0["bei"],
+            p0["bbr"], p0["bbi"], p0["ccr"], p0["cci"],
+            p0["zh"], p0["qmin"], p0["qmax"], p0["sy"], F,
+        )
         parity = {
             "fp_vs_ref": float((y_fp - y_fp_ref).abs().max()),
             "fake_vs_ref": float((y_fk - y_fk_ref).abs().max()),
             "int8_vs_ref": float((y_i8 - y_i8_ref).abs().max()),
+            "int8_opt_vs_ref": float((y_i8_opt - y_i8_ref).abs().max()),
         }
 
         def run_layers(which):
@@ -289,11 +313,12 @@ def main():
                                    sx=p["sx"], zx=p["zx"], qmin=p["qmin"],
                                    qmax=p["qmax"])
                     else:
-                        int8_layer(uc_list[i], p["ar"], p["ai"], p["br"],
-                                   p["bi"], p["cr"], p["ci"], p["za"],
-                                   p["zb"], p["zc"], p["zh"], p["zu"],
-                                   p["MA"], p["MB"], p["qmin"], p["qmax"],
-                                   p["sy"], F)
+                        int8_layer_opt(
+                            uc_list[i], p["aer"], p["aei"], p["ber"],
+                            p["bei"], p["bbr"], p["bbi"], p["ccr"],
+                            p["cci"], p["zh"], p["qmin"], p["qmax"],
+                            p["sy"], F,
+                        )
             return fn
 
         L = u_list[0].shape[-1]
